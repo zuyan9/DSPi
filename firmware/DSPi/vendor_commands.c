@@ -18,6 +18,8 @@
 #include "soft_vcxo.h"
 #include "clock_diag.h"
 #include "i2s_input.h"
+#include "karaoke_mic.h"
+#include "karaoke_usb_mix.h"
 #include "lg_sound_sync.h"
 #include "dac_hw_mute.h"
 #include "audio_pipeline.h"
@@ -417,6 +419,9 @@ static bool pin_used_by_fixed_peripheral_except_mck(uint8_t pin, uint8_t exclude
     if (uart_ctrl_owns_pin(pin)) return true;                 // UART control (if live)
     if (i2c_ctrl_owns_pin(pin)) return true;                  // I2C control (if live)
     if (control_surfaces_owns_pin(pin)) return true;         // Control Surfaces (live bindings)
+#ifdef DSPI_KARAOKE_3A
+    if (karaoke_mic_owns_pin(pin)) return true;               // ES8311 I2C1 + PIO1 I2S fixed pins
+#endif
     return false;
 }
 
@@ -760,6 +765,26 @@ static bool vendor_handle_set_body(tusb_control_request_t const *req) {
             }
             break;
         }
+
+#ifdef DSPI_KARAOKE_3A
+        case REQ_KARAOKE_ES8311: {
+            if (vendor_last_wValue > 4u || buffer->data_len < 1) {
+                handled = false;
+                break;
+            }
+            uint8_t sub = (uint8_t)vendor_last_wValue;
+            if (sub == 3u && buffer->data_len < 2) {
+                handled = false;
+                break;
+            }
+            uint8_t arg0 = vendor_rx_buf[0];
+            uint8_t arg1 = (buffer->data_len >= 2) ? vendor_rx_buf[1] : 0;
+            if (!karaoke_mic_queue_es8311_cmd(sub, arg0, arg1)) {
+                handled = false;
+            }
+            break;
+        }
+#endif
 
         case REQ_SET_BYPASS:
             if (buffer->data_len >= 1) {
@@ -2487,6 +2512,53 @@ static bool vendor_handle_get_body(tusb_control_request_t const *req) {
                         resp = (uint32_t)(int32_t)(p + (p >= 0.0f ? 0.5f : -0.5f));
                         break;
                     }
+#ifdef DSPI_KARAOKE_3A
+                    case 40: {  // ES8311 status: [0]=detected, [1]=optical_tx_active, [23:8]=chip_id(0x8311), [31:24]=pga_reg
+                        extern audio_spdif_instance_t *spdif_instance_ptrs[];
+                        KaraokeMicDiag kd;
+                        karaoke_mic_get_diag(&kd);
+                        bool tx_on = (spdif_instance_ptrs[0] && spdif_instance_ptrs[0]->enabled);
+                        resp = (kd.es8311_detected ? 1u : 0u) |
+                               (tx_on ? 2u : 0u) |
+                               ((uint32_t)kd.es8311_chip_id << 8) |
+                               ((uint32_t)kd.es8311_pga_reg << 24);
+                        break;
+                    }
+                    case 41: {  // Mic ring: [15:0]=fill_frames, [16]=fallback_active, [23:17]=scale_reg, [31:24]=adc_vol_reg
+                        KaraokeMicDiag kd;
+                        karaoke_mic_get_diag(&kd);
+                        resp = (uint32_t)kd.ring_fill_frames |
+                               ((kd.fallback_active ? 1u : 0u) << 16) |
+                               (((uint32_t)kd.es8311_scale_reg & 0x7Fu) << 17) |
+                               ((uint32_t)kd.es8311_adc_vol_reg << 24);
+                        break;
+                    }
+                    case 42: {  // Mic ring stats: [15:0]=underruns, [31:16]=overruns (saturated)
+                        KaraokeMicDiag kd;
+                        karaoke_mic_get_diag(&kd);
+                        uint32_t ur = (kd.underruns > 0xFFFFu) ? 0xFFFFu : kd.underruns;
+                        uint32_t ov = (kd.overruns  > 0xFFFFu) ? 0xFFFFu : kd.overruns;
+                        resp = ur | (ov << 16);
+                        break;
+                    }
+                    case 43: {  // USB mix ASRC: [0]=active, [3:1]=profile, [15:4]=fill, [31:16]=usb_rate/100
+                        KaraokeUsbMixDiag ud;
+                        karaoke_usb_mix_get_diag(&ud);
+                        resp = (ud.active ? 1u : 0u) |
+                               (((uint32_t)ud.asrc_profile & 0x7u) << 1) |
+                               (((uint32_t)ud.ring_fill & 0xFFFu) << 4) |
+                               (((ud.usb_rate_hz / 100u) & 0xFFFFu) << 16);
+                        break;
+                    }
+                    case 44: {  // USB mix ASRC stats: [15:0]=underruns, [31:16]=overruns (saturated)
+                        KaraokeUsbMixDiag ud;
+                        karaoke_usb_mix_get_diag(&ud);
+                        uint32_t ur = (ud.underruns > 0xFFFFu) ? 0xFFFFu : ud.underruns;
+                        uint32_t ov = (ud.overruns  > 0xFFFFu) ? 0xFFFFu : ud.overruns;
+                        resp = ur | (ov << 16);
+                        break;
+                    }
+#endif
 #ifdef DSPI_LOOP_PROF
                     default:
                         if (setup->wValue >= LOOP_PROF_BG_PACE_BASE &&

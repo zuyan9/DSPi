@@ -38,7 +38,7 @@
 //   RP2350 (+ 8-channel alt): (48kHz/1000 + 1) * 8ch * 2B = 784, rounded to 788.
 // The +1 frame accounts for feedback jitter.  Kept in lockstep with
 // AUDIO_EP_MAX_PKT (which is platform-conditional for the same reason).
-#if PICO_RP2350
+#if PICO_RP2350 && !DSPI_USB_STEREO_ONLY
 #define USB_RING_MAX_PKT    788
 #else
 #define USB_RING_MAX_PKT    582

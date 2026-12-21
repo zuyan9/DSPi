@@ -642,6 +642,7 @@ void audio_spdif_set_enabled(audio_spdif_instance_t *inst, bool enabled) {
             pio_sm_set_enabled(inst->pio, inst->pio_sm, true);
         } else {
             pio_sm_set_enabled(inst->pio, inst->pio_sm, false);
+            pio_sm_set_pins_with_mask(inst->pio, inst->pio_sm, 0u, 1u << inst->pin);
             ring_dma_stop(inst);
         }
         inst->enabled = enabled;

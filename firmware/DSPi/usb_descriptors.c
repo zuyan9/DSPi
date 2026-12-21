@@ -21,10 +21,14 @@
 
 char usb_descriptor_str_serial[17] = "0123456789ABCDEF";
 
+#ifndef DSPI_USB_PRODUCT_NAME
+#define DSPI_USB_PRODUCT_NAME "Weeb Labs DSPi"
+#endif
+
 static const char *const string_table[] = {
     "",                    // 0 — placeholder; langid returned separately
     "GitHub.com/WeebLabs", // 1 — manufacturer
-    "Weeb Labs DSPi",      // 2 — product
+    DSPI_USB_PRODUCT_NAME, // 2 — product
     usb_descriptor_str_serial, // 3 — serial (populated at boot)
 };
 
@@ -121,7 +125,7 @@ static const tusb_desc_device_t device_descriptor = {
 // the host-compatibility note).  The Input Terminal descriptor itself is a
 // fixed 12 bytes regardless of channel count; only the Feature Unit grows
 // (one bmaControls byte per logical channel).
-#if PICO_RP2350
+#if PICO_RP2350 && !DSPI_USB_STEREO_ONLY
 #define UAC1_IN_CHANNELS     8
 #define UAC1_CHANNEL_CONFIG  0x063F   // 7.1: FL FR FC LFE BL BR SL SR
 #else
@@ -137,7 +141,7 @@ static const tusb_desc_device_t device_descriptor = {
 // One stereo AS alt block (3 discrete rates) = std(9) + general(7)
 // + format-type-I(17) + iso OUT(9) + CS iso(7) + iso feedback(9) = 58.
 #define AS_STEREO_ALT_LEN  (9 + 7 + 17 + 9 + 7 + 9)
-#if PICO_RP2350
+#if PICO_RP2350 && !DSPI_USB_STEREO_ONLY
 // Multichannel alt block (4/6/8 ch): format-type-I carries a single rate so it
 // is 11 bytes (N + 1×3).  Block = std(9)+general(7)+fmt(11)+OUT(9)+CS(7)+FB(9).
 #define AS_MULTICH_ALT_LEN  (9 + 7 + 11 + 9 + 7 + 9)
@@ -177,7 +181,7 @@ static const tusb_desc_device_t device_descriptor = {
 #define OFFSET_AS_ALT2      (OFFSET_AS_ALT1 + AS_STEREO_ALT_LEN)
 #define OFFSET_ALT2_DATA_EP (OFFSET_AS_ALT2 + 9 + 7 + 17)
 #define OFFSET_ALT2_FB_EP   (OFFSET_ALT2_DATA_EP + 9 + 7)
-#if PICO_RP2350
+#if PICO_RP2350 && !DSPI_USB_STEREO_ONLY
 // Multichannel alts 3..6 (each AS_MULTICH_ALT_LEN; fmt is 11 bytes).
 #define OFFSET_AS_ALT3      (OFFSET_AS_ALT2 + AS_STEREO_ALT_LEN)
 #define OFFSET_ALT3_DATA_EP (OFFSET_AS_ALT3 + 9 + 7 + 11)
@@ -277,7 +281,7 @@ const uint8_t usb_config_descriptor[] = {
     0x01,                               // bControlSize
     0x03,                               // bmaControls[0] master: MUTE|VOLUME
     0x00, 0x00,                         // bmaControls ch 1, ch 2
-#if PICO_RP2350
+#if PICO_RP2350 && !DSPI_USB_STEREO_ONLY
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // bmaControls ch 3..8 (8-channel mode)
 #endif
     0x00,                               // iFeature
@@ -423,7 +427,7 @@ const uint8_t usb_config_descriptor[] = {
     0x02,
     0x00,
 
-#if PICO_RP2350
+#if PICO_RP2350 && !DSPI_USB_STEREO_ONLY
     // ====================================================================
     // Multichannel AS alts (RP2350 only): alts 3/4/5 = 4/6/8ch 16-bit,
     // alt 6 = 4ch 24-bit (all 48 kHz).  Same OUT/feedback EP addresses as
@@ -595,7 +599,7 @@ const uint16_t usb_config_descriptor_len = CONFIG_TOTAL_LEN;
 const uint8_t *const usb_audio_data_ep_desc[] = {
     &usb_config_descriptor[OFFSET_ALT1_DATA_EP],
     &usb_config_descriptor[OFFSET_ALT2_DATA_EP],
-#if PICO_RP2350
+#if PICO_RP2350 && !DSPI_USB_STEREO_ONLY
     &usb_config_descriptor[OFFSET_ALT3_DATA_EP],   // 4ch
     &usb_config_descriptor[OFFSET_ALT4_DATA_EP],   // 6ch
     &usb_config_descriptor[OFFSET_ALT5_DATA_EP],   // 8ch
@@ -605,7 +609,7 @@ const uint8_t *const usb_audio_data_ep_desc[] = {
 const uint8_t *const usb_audio_fb_ep_desc[] = {
     &usb_config_descriptor[OFFSET_ALT1_FB_EP],
     &usb_config_descriptor[OFFSET_ALT2_FB_EP],
-#if PICO_RP2350
+#if PICO_RP2350 && !DSPI_USB_STEREO_ONLY
     &usb_config_descriptor[OFFSET_ALT3_FB_EP],     // 4ch
     &usb_config_descriptor[OFFSET_ALT4_FB_EP],     // 6ch
     &usb_config_descriptor[OFFSET_ALT5_FB_EP],     // 8ch

@@ -966,17 +966,25 @@ static uint32_t _fifo_inflight_words(uint32_t done_snapshot)
 // space. Never published-count + in-flight: with rd inside the in-flight
 // block that double-counts and the reader overruns into stale ring data.
 // Interrupts must be disabled by the caller.
-static uint32_t _fifo_live_count_locked(void)
+static uint32_t __attribute__((noinline)) __time_critical_func(_fifo_live_count_locked)(void)
 {
     // Outside STABLE the in-flight block is unverified or raw capture data.
     if (state != SPDIF_RX_STATE_STABLE) return 0;
-    uint32_t live_wr = _ptr_inc(buff_wr_done_ptr,
-                                _fifo_inflight_words(buff_wr_done_ptr));
-    uint32_t avail = (live_wr + SPDIF_RX_FIFO_SIZE * 2 - buff_rd_ptr) %
-                     (SPDIF_RX_FIFO_SIZE * 2);
-    // rd briefly ahead of live_wr in the completion-to-IRQ window: empty.
-    if (avail > SPDIF_RX_FIFO_SIZE) avail = 0;
-    return avail;
+    uint32_t inflight = _fifo_inflight_words(buff_wr_done_ptr);
+    uint32_t done_raw = (buff_wr_done_ptr >= buff_rd_ptr)
+                        ? (buff_wr_done_ptr - buff_rd_ptr)
+                        : (buff_wr_done_ptr + SPDIF_RX_FIFO_SIZE * 2 - buff_rd_ptr);
+    if (done_raw > SPDIF_RX_FIFO_SIZE) {
+        // Live-tail reader is ahead of buff_wr_done_ptr by lead = 2*N - done_raw.
+        // Valid only while inflight > lead; in the completion-to-IRQ window, empty.
+        uint32_t lead = SPDIF_RX_FIFO_SIZE * 2 - done_raw;
+        return (inflight > lead) ? (inflight - lead) : 0u;
+    }
+    // Reader is at or behind buff_wr_done_ptr: done_raw <= SPDIF_RX_FIFO_SIZE.
+    // When the FIFO hits full (done_raw == SPDIF_RX_FIFO_SIZE) and inflight > 0,
+    // cap at SPDIF_RX_FIFO_SIZE instead of returning 0 (prevents live-tail deadlock).
+    uint32_t total = done_raw + inflight;
+    return (total > SPDIF_RX_FIFO_SIZE) ? SPDIF_RX_FIFO_SIZE : total;
 }
 
 // DSPi patch: fifo count including the in-flight block's landed words.

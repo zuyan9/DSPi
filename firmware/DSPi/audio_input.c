@@ -34,8 +34,12 @@ InputArenaOwner input_arena_get_owner(void) {
     return arena_owner;
 }
 
-// Active input source — default to USB
+// Active input source — default to USB (or SPDIF optical+3.5mm mix on Karaoke 3A)
+#ifdef DSPI_KARAOKE_3A
+volatile uint8_t active_input_source = INPUT_SOURCE_SPDIF;
+#else
 volatile uint8_t active_input_source = INPUT_SOURCE_USB;
+#endif
 
 // SPDIF RX GPIO pin — device-level setting (not per-preset)
 uint8_t spdif_rx_pin = PICO_SPDIF_RX_PIN_DEFAULT;
@@ -61,6 +65,8 @@ uint8_t i2s_rx_pin[I2S_RX_MAX_PAIRS] = {
 #if I2S_RX_MAX_PAIRS > 1
 #ifdef DSPI_PLATFORM_PINS
     PICO_I2S_RX_PIN2_DEFAULT, PICO_I2S_RX_PIN3_DEFAULT, PICO_I2S_RX_PIN4_DEFAULT,
+#elif defined(DSPI_KARAOKE_3A)
+    10, 11, 12,                         // keep off ES8311 BCK/LRCK/DOUT (GPIO 2/3/4)
 #else
     2, 3, 4,                            // pairs 1/2/3 = GPIO 2/3/4
 #endif
@@ -79,7 +85,11 @@ uint8_t i2s_clock_mode = I2S_CLOCK_MODE_MASTER;
 
 // Deferred input source switch
 volatile bool input_source_change_pending = false;
+#ifdef DSPI_KARAOKE_3A
+volatile uint8_t pending_input_source = INPUT_SOURCE_SPDIF;
+#else
 volatile uint8_t pending_input_source = INPUT_SOURCE_USB;
+#endif
 
 // Deferred I2S clock-mode apply (handled in main loop)
 volatile bool i2s_clock_mode_change_pending = false;

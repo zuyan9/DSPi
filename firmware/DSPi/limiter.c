@@ -226,6 +226,16 @@ void limiter_config_defaults(void) {
         limiter_config[k].threshold_db = LIMITER_DEFAULT_THRESHOLD;
         limiter_config[k].release_ms   = LIMITER_DEFAULT_RELEASE;
     }
+#ifdef DSPI_KARAOKE_3A
+    // Protect Optical Out L/R against hard digital clipping when Optical + 3.5mm sum > 0 dBFS.
+    // Transparent unity gain below -0.5 dBFS; user can disable or adjust via REQ_LIMITER.
+    for (int k = 0; k < 2 && k < NUM_OUTPUT_CHANNELS; k++) {
+        limiter_config[k].enabled      = true;
+        limiter_config[k].link_group   = 1;
+        limiter_config[k].threshold_db = -0.5f;
+        limiter_config[k].release_ms   = 100.0f;
+    }
+#endif
 }
 
 // ---------------------------------------------------------------------------

@@ -13,6 +13,7 @@
 #include "bulk_params.h"
 #include "control_surfaces.h"           // CsMacro sizes resp_small
 #include "control_surfaces_display.h"   // display instance exclusion
+#include "karaoke_mic.h"                // ES8311 I2C1 instance exclusion (Karaoke 3A)
 
 #include <string.h>
 #include "pico/stdlib.h"
@@ -364,6 +365,10 @@ uint8_t i2c_ctrl_validate(const I2cCtrlConfig *cfg) {
     // reset that block out from under it.
     if (cs_display_live_instance() == (int)i2c_instance_index(cfg->sda_pin))
         return PIN_CONFIG_PIN_IN_USE;
+#ifdef DSPI_KARAOKE_3A
+    if (karaoke_mic_i2c_instance() == (int)i2c_instance_index(cfg->sda_pin))
+        return PIN_CONFIG_PIN_IN_USE;
+#endif
     uint8_t st = ctrl_iface_check_pin(cfg->sda_pin);
     if (st == PIN_CONFIG_SUCCESS) st = ctrl_iface_check_pin(cfg->scl_pin);
     return st;

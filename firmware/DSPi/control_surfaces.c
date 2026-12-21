@@ -46,6 +46,7 @@
 #include "i2c_control.h"
 #include "usb_audio.h"
 #include "bg_job.h"
+#include "karaoke_mic.h"
 
 #include "hardware/adc.h"
 #include "hardware/gpio.h"
@@ -1661,6 +1662,10 @@ static uint8_t cs_validate_display_container(const CsBinding *b, uint8_t slot) {
 #endif
     if (i2c_ctrl_live_instance() == (int)((b->gpio[0] >> 1) & 1))
         return CS_STATUS_I2C_IN_USE;
+#ifdef DSPI_KARAOKE_3A
+    if (karaoke_mic_i2c_instance() == (int)((b->gpio[0] >> 1) & 1))
+        return CS_STATUS_I2C_IN_USE;
+#endif
     for (uint8_t s = 0; s < CS_MAX_BINDINGS; s++) {
         if (s == slot || !s_rt[s].active) continue;
         if (s_cfg.bindings[s].type == CS_TYPE_DISPLAY)

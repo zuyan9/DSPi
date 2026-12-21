@@ -27,6 +27,8 @@
 #include "soft_vcxo.h"
 #include "clock_diag.h"
 #include "i2s_input.h"
+#include "karaoke_mic.h"
+#include "karaoke_usb_mix.h"
 #include "spdif_rx.h"
 #include "lg_sound_sync.h"
 #include "dac_hw_mute.h"
@@ -205,7 +207,9 @@ static void perform_rate_change(uint32_t new_freq, bool defer_output_to_input_pr
 
     // Pre-compute nominal feedback and reset controller
     nominal_feedback_10_14 = ((uint64_t)new_freq << 14) / 1000;
-    feedback_10_14 = nominal_feedback_10_14;
+    if (active_input_source == INPUT_SOURCE_USB) {
+        feedback_10_14 = nominal_feedback_10_14;
+    }
     reset_usb_feedback_loop();
 
     dsp_recalculate_all_filters((float)new_freq);
@@ -239,6 +243,11 @@ static void perform_rate_change(uint32_t new_freq, bool defer_output_to_input_pr
     // S/PDIF slot dividers and MCK at the new rate. complete_pipeline_reset()
     // (or the caller's prefill block) restarts in sync afterwards.
     apply_nominal_output_rate(new_freq);
+
+#ifdef DSPI_KARAOKE_3A
+    // Keep concurrent ES8311 I2S BCK/LRCK divider locked 1:1 to SPDIF TX rate
+    karaoke_mic_set_rate(new_freq);
+#endif
 
     // Reset the output rings (old-rate audio) and restart outputs in sync at
     // the new PIO divider.
@@ -895,7 +904,9 @@ static void process_pin_changes(uint8_t mask) {
 // (type switch, global resync, stream activation).
 static void reset_usb_feedback_loop(void) {
     fb_ctrl_reset(&fb_ctrl, nominal_feedback_10_14 << 2);
-    feedback_10_14 = nominal_feedback_10_14;
+    if (active_input_source == INPUT_SOURCE_USB) {
+        feedback_10_14 = nominal_feedback_10_14;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -974,6 +985,10 @@ bool pipeline_producer_is_streaming(void) {
     if (active_input_source == INPUT_SOURCE_USB && sync_started) return true;
     if (input_source_is_spdif(active_input_source) &&
         spdif_input_get_state() == SPDIF_INPUT_LOCKED) return true;
+#ifdef DSPI_KARAOKE_3A
+    if (input_source_is_spdif(active_input_source) &&
+        karaoke_mic_is_fallback_active()) return true;
+#endif
     if (active_input_source == INPUT_SOURCE_I2S &&
         i2s_input_get_state() == I2S_INPUT_RUNNING) return true;
 #if PICO_RP2350
@@ -1029,6 +1044,14 @@ static void pipeline_service_producer(bool lock_gated) {
         usb_audio_drain_ring();
     } else if (input_source_is_spdif(active_input_source)) {
         spdif_input_poll();
+#ifdef DSPI_KARAOKE_3A
+        // Let fallback stay the active producer until prepare_pipeline_reset()
+        // clears fallback_active (spdif_input_poll() already yields while active),
+        // so Fallback -> Optical Lock fades out in 8 ms instead of stalling 200 ms.
+        if (karaoke_mic_is_fallback_active()) {
+            karaoke_mic_poll_standalone();
+        }
+#endif
 #if PICO_RP2350
     } else if (active_input_source == INPUT_SOURCE_ADAT) {
         adat_input_poll();
@@ -1139,6 +1162,10 @@ static void prepare_pipeline_reset(uint32_t mute_samples) {
     // call sites.)
     i2s_prefilling = false;
     adat_prefilling = false;
+#ifdef DSPI_KARAOKE_3A
+    karaoke_mic_set_fallback_active(false);
+    karaoke_mic_note_spdif_locked();
+#endif
     __dmb();
 
     // preset_loading now owns the mute, so drop the fade request (it would
@@ -1440,6 +1467,9 @@ static void complete_pipeline_reset(void) {
     // the input would misframe and swap L/R permanently.  No-op unless the
     // input is RUNNING in the slave role.
     i2s_input_resync();
+#ifdef DSPI_KARAOKE_3A
+    karaoke_mic_reanchor();
+#endif
 
 #if PICO_RP2350
     // Phase 6: restart the ADAT bulk output against current config.  ADAT is
@@ -1691,17 +1721,24 @@ void core0_init() {
         __asm__ volatile("vmsr fpscr, %0" : : "r"(fpscr));
     }
 
+    // Drop flash clock divider to sys_clk/6 BEFORE stepping up to 307.2 MHz so
+    // the QSPI flash (e.g. P25Q16H on XIAO RP2350) never briefly runs at ~102 MHz
+    // before the divider takes effect (25 MHz -> 51.2 MHz instead of 50 -> 102 -> 51.2 MHz).
+    // Subsequent flash ops go through the wrappers in flash_clkdiv.c which restore this.
+    dspi_flash_apply_clkdiv();
+
     // RP2350: 307.2MHz (VCO 1536 / 5 / 1) — integer SPDIF/I2S dividers at 48kHz
+#ifdef SEEED_XIAO_RP2350
+    vreg_set_voltage(VREG_VOLTAGE_1_20);
+#else
     vreg_set_voltage(VREG_VOLTAGE_1_15);
+#endif
     busy_wait_ms(10);
 
     if (!set_sys_clock_hz(307200000, false)) {
         set_sys_clock_hz(150000000, false);
     }
 
-    // Drop flash clock from ROM default (~102 MHz) to sys_clk/6 ≈ 51.2 MHz
-    // for parity with RP2040.  Subsequent flash ops go through the wrappers
-    // in flash_clkdiv.c which restore this after each erase/program.
     dspi_flash_apply_clkdiv();
 #else
     vreg_set_voltage(VREG_VOLTAGE_1_15);
@@ -1710,7 +1747,11 @@ void core0_init() {
     set_sys_clock_pll(1536000000, 5, 1);
 #endif
 
+#ifndef SEEED_XIAO_RP2350
+    // On Raspberry Pi Pico / Pico 2, GPIO 23 puts the RT6150 SMPS into PWM mode.
+    // On Seeed XIAO RP2350, GPIO 23 powers the onboard WS2812 RGB LED — leave it off.
     gpio_init(23); gpio_set_dir(23, GPIO_OUT); gpio_put(23, 1);
+#endif
 
     pico_get_unique_board_id_string(usb_descriptor_str_serial, 17);
 
@@ -1845,6 +1886,13 @@ void core0_init() {
     // Initialize I2S RX subsystem (no PIO/DMA resources claimed yet)
     i2s_input_init();
 
+#ifdef DSPI_KARAOKE_3A
+    // Start concurrent ES8311 3.5mm ADC (PIO1 SM3 + DMA ch10 + I2C1)
+    // and precompute on-demand USB ASRC polyphase sinc tables into RAM.
+    karaoke_mic_init(audio_state.freq);
+    karaoke_usb_mix_init();
+#endif
+
     // Initialize the LG Sound Sync state machine.  Must come AFTER
     // preset_boot_load() (which sets s_enabled from the loaded slot via
     // apply_slot_to_live → lg_sound_sync_set_enabled) so the streaks/
@@ -1880,6 +1928,11 @@ void core0_init() {
     // boot was the odd one out.
     if (input_source_is_spdif(active_input_source)) {
         prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
+#ifdef DSPI_KARAOKE_3A
+        // Start with Optical Out (J4) dark (GPIO 6 LOW) until Optical In locks
+        // or 3.5mm/USB audio wakes standalone fallback, preserving WiiM / speaker auto-sense.
+        drain_and_disable_outputs();
+#endif
         spdif_input_start();
     } else if (active_input_source == INPUT_SOURCE_I2S) {
         // Defensive parity with the SPDIF branch.  In practice
@@ -1961,21 +2014,94 @@ static void input_service_handshakes(void) {
     if (input_source_is_spdif(active_input_source)) {
         SpdifInputState rx_state = spdif_input_get_state();
 
-        // Lock acquired: drain outputs, seed the VCXO, prefill, then start. The DAC
-        // mute hold armed by prepare_pipeline_reset() must complete BEFORE the drain
-        // stops the output clocks; the seed waits for a usable rate window.
+#ifdef DSPI_KARAOKE_3A
+        // Smart Optical TX auto-sense for downstream WiiM Pro / speakers:
+        //   - Optical In LOCKED (TV on): Optical Out stays ON continuously.
+        //   - Optical In ABSENT (TV off):
+        //       * Wake standalone fallback (Optical Out ON) whenever 3.5mm audio
+        //         (> -60 dBFS), non-silent USB audio, or siggen is active.
+        //       * When all 3 inputs stay idle (after the 600 ms unlock grace or
+        //         5 s after standalone 3.5mm/USB goes silent), fade out and turn
+        //         Optical Out completely dark (GPIO 6 LOW) so downstream auto-sense
+        //         and auto-standby work natively.
+        static uint64_t karaoke_fb_last_act_us = 0;
+
+        if (rx_state == SPDIF_INPUT_LOCKED) {
+            karaoke_mic_note_spdif_locked();
+            if (karaoke_mic_is_fallback_active()) {
+                if (spdif_prefilling) {
+                    pipeline_latch_mute_silence();
+                    spdif_prefilling = false;
+                }
+                prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
+                spdif_prefilling = false;
+                pipeline_reset_cpu_metering();
+            }
+        } else {
+            karaoke_mic_note_spdif_unlocked();
+            bool want_fallback = karaoke_mic_has_signal() ||
+                                 karaoke_usb_mix_has_signal() ||
+                                 siggen_running;
+            uint64_t now_us = time_us_64();
+            if (want_fallback) {
+                karaoke_fb_last_act_us = now_us;
+            }
+
+            if (karaoke_mic_is_fallback_active()) {
+                if (!want_fallback &&
+                    (now_us - karaoke_fb_last_act_us) >= KARAOKE_STANDBY_IDLE_US) {
+                    if (spdif_prefilling) {
+                        pipeline_latch_mute_silence();
+                        spdif_prefilling = false;
+                    }
+                    prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
+                    drain_and_disable_outputs();
+                    karaoke_mic_mark_standby();
+                    spdif_prefilling = false;
+                    pipeline_reset_cpu_metering();
+                }
+            } else if (preset_loading && !spdif_prefilling &&
+                       dac_hw_mute_hold_elapsed() && !rate_change_pending &&
+                       karaoke_mic_fallback_delay_elapsed()) {
+                if (want_fallback) {
+                    drain_and_disable_outputs();
+                    input_servo_reset();
+                    preset_loading = false;
+                    preset_mute_counter = 0;
+                    spdif_prefilling = true;
+                    karaoke_mic_discard_queued();
+                    karaoke_usb_mix_reset();
+                    karaoke_mic_set_fallback_active(true);
+                } else {
+                    extern audio_spdif_instance_t *spdif_instance_ptrs[];
+                    if (spdif_instance_ptrs[0] && spdif_instance_ptrs[0]->enabled) {
+                        drain_and_disable_outputs();
+                    }
+                }
+            }
+        }
+#endif
+
+        // Lock acquired: wait for any deferred rate change first (matching ADAT /
+        // I2S-slave gating), then drain outputs, seed the VCXO, prefill, and start.
         if (rx_state == SPDIF_INPUT_LOCKED && preset_loading && !spdif_prefilling
                 && dac_hw_mute_hold_elapsed() && spdif_input_seed_ready()) {
-            spdif_input_check_rate_change();
-            // Disable outputs and drain consumer buffers so they can
-            // be prefilled with real audio before playback begins.
-            drain_and_disable_outputs();
-            // Step sys_clk to the source while every output clock is stopped.
-            spdif_input_seed_servo();
-            preset_loading = false;
-            preset_mute_counter = 0;
-            spdif_prefilling = true;
-            spdif_input_discard_queued();   // prefill starts from live input
+            if (!spdif_input_check_rate_change()) {
+                drain_and_disable_outputs();
+                spdif_input_seed_servo();
+                preset_loading = false;
+                preset_mute_counter = 0;
+                spdif_prefilling = true;
+                spdif_input_discard_queued();   // prefill starts from live input
+#ifdef DSPI_KARAOKE_3A
+                karaoke_mic_reanchor();
+                karaoke_usb_mix_reset();
+#endif
+            } else {
+                uint32_t floor_samples = samples_for_duration_ms(
+                    audio_state.freq ? audio_state.freq : 48000u, PIPELINE_OP_MUTE_FLOOR_MS);
+                if (preset_mute_counter < floor_samples) preset_mute_counter = floor_samples;
+            }
         } else if (rx_state == SPDIF_INPUT_LOCKED && preset_loading && !spdif_prefilling) {
             // Muted blocks keep flowing while this waits and burn preset_mute_counter;
             // left to expire it clears preset_loading and this branch never fires.
@@ -1985,7 +2111,12 @@ static void input_service_handshakes(void) {
         }
 
         // Prefill: wait for the slot 0 ring to reach the target fill before enabling outputs
-        if (spdif_prefilling) {
+        if (spdif_prefilling &&
+            (rx_state == SPDIF_INPUT_LOCKED
+#ifdef DSPI_KARAOKE_3A
+             || karaoke_mic_is_fallback_active()
+#endif
+            )) {
             if (slot_fill_at_target(0)) {
                 enable_outputs_in_sync();
                 spdif_prefilling = false;
@@ -1996,8 +2127,17 @@ static void input_service_handshakes(void) {
             }
         }
 
-        // Handle lock loss: mute output immediately
-        if (rx_state == SPDIF_INPUT_RELOCKING && !preset_loading && !spdif_prefilling) {
+        // Handle lock loss (including aborting an in-flight Optical prefill so
+        // outputs and Karaoke standalone fallback can never deadlock).
+        if (rx_state == SPDIF_INPUT_RELOCKING && (!preset_loading || spdif_prefilling)
+#ifdef DSPI_KARAOKE_3A
+                && !karaoke_mic_is_fallback_active()
+#endif
+        ) {
+            if (spdif_prefilling) {
+                pipeline_latch_mute_silence();
+                spdif_prefilling = false;
+            }
             prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
             spdif_prefilling = false;
             pipeline_reset_cpu_metering();
@@ -2149,9 +2289,13 @@ static void input_service_servos(void) {
 }
 
 int main(void) {
-    // Initial LED on to show we're alive
+    // Initial LED on to show we're alive (active-low on Seeed XIAO RP2350)
     gpio_init(25); gpio_set_dir(25, GPIO_OUT);
+#ifdef SEEED_XIAO_RP2350
+    gpio_put(25, 0);
+#else
     gpio_put(25, 1);
+#endif
 
 #if !PICO_RP2350
     set_sys_clock_pll(1536000000, 4, 2);
@@ -2203,6 +2347,11 @@ int main(void) {
         // and post-clock-restart release holds on schedule.  Two loads +
         // branches when no deadline is in flight (the steady state).
         dac_hw_mute_tick();
+
+#ifdef DSPI_KARAOKE_3A
+        // Service any deferred ES8311 I2C control command from USB
+        karaoke_mic_service();
+#endif
 
         // Stream input is delivered between every segment that can run long
         // (host commands, housekeeping, a background step, deferred work), so
@@ -2722,12 +2871,12 @@ int main(void) {
             uint32_t r = pending_rate;
             rate_change_pending = false;
             usb_audio_drain_ring();  // Process old-rate packets before clock switch
-            // For I2S/ADAT input the main-loop prefill block owns the output
-            // restart + mute release; defer so complete_pipeline_reset()
-            // doesn't release the mute before that block's drain (for ADAT,
-            // before the receiver has even re-locked).  USB/SPDIF restart here.
+            // For I2S/ADAT/SPDIF input the main-loop prefill block owns the output
+            // restart + mute release; defer so complete_pipeline_reset() doesn't
+            // release the mute before that block's drain/seed/prefill.
             perform_rate_change(r, active_input_source == INPUT_SOURCE_I2S ||
-                                   active_input_source == INPUT_SOURCE_ADAT);
+                                   active_input_source == INPUT_SOURCE_ADAT ||
+                                   input_source_is_spdif(active_input_source));
         }
 
         // Handle loudness table recomputation
@@ -3567,6 +3716,20 @@ int main(void) {
                 }
 
                 active_input_source = new_source;
+#ifdef DSPI_KARAOKE_3A
+                // Reset USB overlay ring AFTER active_input_source flips so no
+                // concurrent USB packet can race the reset when leaving SPDIF.
+                if (input_source_is_spdif(old_source) || input_source_is_spdif(new_source)) {
+                    karaoke_usb_mix_reset();
+                }
+                // Returning from USB mode to SPDIF: clear any USB-mode host
+                // attenuation left on audio_state.vol_mul so Optical/3.5mm stay
+                // at 0 dB and USB Mix is not double-attenuated.
+                if (old_source == INPUT_SOURCE_USB && input_source_is_spdif(new_source) &&
+                    audio_state.volume != 0) {
+                    update_user_volume(0.0f);
+                }
+#endif
                 rta_restart();
 
                 // The option in force depends on the source (low latency needs a

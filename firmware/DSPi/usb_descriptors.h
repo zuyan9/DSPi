@@ -35,7 +35,10 @@
 // 0x0202 → 0x0203 for the 4ch/6ch input alts + the unified channel model
 // (per-input EQ/metering, wire V16 / slot V21).
 // 0x0203 → 0x0204 adds RP2350 alt 6 (4ch / 24-bit / 48 kHz).
+// Custom board headers (e.g. Karaoke 3A stereo-only) may override USB_BCD_DEVICE.
+#ifndef USB_BCD_DEVICE
 #define USB_BCD_DEVICE  0x0204
+#endif
 
 // ----------------------------------------------------------------------------
 // ENDPOINT ADDRESSES
@@ -43,7 +46,7 @@
 
 #define AUDIO_OUT_ENDPOINT  0x01U
 #define AUDIO_IN_ENDPOINT   0x82U
-#if PICO_RP2350
+#if PICO_RP2350 && !DSPI_USB_STEREO_ONLY
 // RP2350 also serves an 8-channel/48 kHz/16-bit alt (5): 48 frames × 8 ch ×
 // 2 B = 768 B, + 1 jitter frame (16 B) = 784, rounded up to a 4-byte-aligned
 // 788.  This single value sizes the iso OUT EP for all alts (the EP buffer is

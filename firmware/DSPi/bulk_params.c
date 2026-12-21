@@ -26,6 +26,7 @@
 #include "notify.h"
 #include "uart_control.h"
 #include "i2c_control.h"
+#include "karaoke_mic.h"
 
 #include <string.h>
 #include <stdio.h>   // printf() for rejected-config diagnostics
@@ -487,6 +488,9 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
             // GPIOs: over UART/I2C that would sever the link doing the push
             // (the self-lockout the USB-only config rule exists to prevent).
             if (uart_ctrl_owns_pin(pin) || i2c_ctrl_owns_pin(pin)) valid = false;
+#ifdef DSPI_KARAOKE_3A
+            if (karaoke_mic_owns_pin(pin)) valid = false;
+#endif
             output_pins[i] = valid ? pin : default_pins[i];
         }
 
@@ -505,6 +509,9 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
 #endif
 #endif
             if (uart_ctrl_owns_pin(pin) || i2c_ctrl_owns_pin(pin)) valid = false;
+#ifdef DSPI_KARAOKE_3A
+            if (karaoke_mic_owns_pin(pin)) valid = false;
+#endif
             if (valid && pin != spdif_rx_pin) {
                 spdif_rx_pin = pin;
                 if (active_input_source == INPUT_SOURCE_SPDIF) {
@@ -530,6 +537,9 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
 #endif
 #endif
             if (uart_ctrl_owns_pin(pin) || i2c_ctrl_owns_pin(pin)) valid = false;
+#ifdef DSPI_KARAOKE_3A
+            if (karaoke_mic_owns_pin(pin)) valid = false;
+#endif
             if (valid && pin != spdif_rx_pin_ext[i]) {
                 spdif_rx_pin_ext[i] = pin;
                 if (input_source_is_spdif(active_input_source) &&

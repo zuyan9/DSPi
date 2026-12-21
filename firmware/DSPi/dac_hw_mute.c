@@ -52,6 +52,7 @@
 #include "bulk_params.h"       /* WireBulkParams offsets */
 #include "uart_control.h"      /* uart_ctrl_owns_pin */
 #include "i2c_control.h"       /* i2c_ctrl_owns_pin */
+#include "karaoke_mic.h"       /* karaoke_mic_owns_pin */
 
 #include "hardware/gpio.h"
 #include "pico/time.h"         /* time_us_64 */
@@ -177,6 +178,9 @@ static bool collides_with_other_subsystem(uint8_t pin) {
         if (spdif_input_enabled(i) && pin == spdif_rx_pin_for_index(i)) return true;
     /* Live UART / I2C control interface pins */
     if (uart_ctrl_owns_pin(pin) || i2c_ctrl_owns_pin(pin)) return true;
+#ifdef DSPI_KARAOKE_3A
+    if (karaoke_mic_owns_pin(pin)) return true;
+#endif
 #if PICO_RP2350
     /* ADAT output and input, only while enabled */
     if (adat_output_config_enabled() && pin == adat_output_pin()) return true;

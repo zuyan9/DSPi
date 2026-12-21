@@ -41,6 +41,7 @@
 #include "hardware/sync.h"    /* save_and_disable_interrupts */
 #include "pico/time.h"        /* time_us_64 */
 
+#include <math.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -113,6 +114,22 @@ static bool     s_lg_imposed_mute = false;
 /* Pure helpers                                                        */
 /* ------------------------------------------------------------------ */
 
+#ifdef DSPI_KARAOKE_3A
+/* Perceptual shifted-log taper for LG Sound Sync [0..100] -> dB [-60..0]:
+ *   44 * log10((v + 4) / 104)
+ * Smooth night-listening steps at 1..10 (-58..-38 dB, no 6 dB cliff),
+ * natural TV/headphone loudness at 15..50 (-32.5..-12.5 dB), and exact
+ * 0.0 dB unity at 100 (mute at 0). Paired with fractional-dB vol_mul in
+ * update_user_volume(), every single remote click 1..100 moves smoothly. */
+static inline float lg_vol_to_db(uint8_t lg_vol) {
+    if (lg_vol == 0u) return -(float)CENTER_VOLUME_INDEX;
+    if (lg_vol >= 100u) return 0.0f;
+    float db = 44.0f * log10f(((float)lg_vol + 4.0f) * (1.0f / 104.0f));
+    if (db < -(float)(CENTER_VOLUME_INDEX - 1)) db = -(float)(CENTER_VOLUME_INDEX - 1);
+    if (db > 0.0f) db = 0.0f;
+    return db;
+}
+#else
 /* Map LG vol [0..100] → vol_index [0..CENTER_VOLUME_INDEX] proportionally
  * with round-half-up division.  Endpoints land cleanly:
  *   lg=0   → vol_index=0   (silent  — db_to_vol[0] = 0)
@@ -131,6 +148,7 @@ static inline uint8_t lg_vol_to_vol_index(uint8_t lg_vol) {
     if (idx > CENTER_VOLUME_INDEX) idx = CENTER_VOLUME_INDEX;
     return idx;
 }
+#endif
 
 /* LG model layouts.
  *
@@ -226,6 +244,14 @@ static inline void lg_decode_volume(const uint8_t cs[24], const LgLayout *L,
  * Click-free transitions are guaranteed by the audio pipeline's per-
  * packet ramp — this function just writes the target. */
 static void apply_lg_state(uint8_t lg_vol, bool lg_mute) {
+#ifdef DSPI_KARAOKE_3A
+    uint8_t cache_key = (lg_vol > 100u) ? 100u : lg_vol;
+    if (cache_key != (uint8_t)s_last_applied_vol_index ||
+        s_last_applied_vol_index < 0) {
+        update_user_volume(lg_vol_to_db(cache_key));
+        s_last_applied_vol_index = (int16_t)cache_key;
+    }
+#else
     uint8_t vol_index = lg_vol_to_vol_index(lg_vol);
 
     /* Volume.  Coalesce no-op writes — at 50 ms poll cadence with no
@@ -243,6 +269,7 @@ static void apply_lg_state(uint8_t lg_vol, bool lg_mute) {
         update_user_volume(db);
         s_last_applied_vol_index = (int16_t)vol_index;
     }
+#endif
 
     /* Mute.  Drives user_mute (the vendor mute, OR'd with audio_state.mute
      * in the audio pipeline).  Tracks `s_lg_imposed_mute` so leave_present

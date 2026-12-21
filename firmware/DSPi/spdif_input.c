@@ -13,6 +13,8 @@
 #include "spdif_input.h"
 #include "audio_input.h"
 #include "audio_pipeline.h"
+#include "karaoke_mic.h"
+#include "karaoke_usb_mix.h"
 #include "input_capture_arena.h"
 #include "config.h"
 #include "dsp_pipeline.h"
@@ -86,6 +88,35 @@ static uint32_t servo_long_span_ms = 0; // last long-window anchor span (ms)
 #define LOCK_DEBOUNCE_US  2000u
 static uint32_t lock_time_us = 0;
 static bool     lock_debounced = false;
+
+// Per-frame live-FIFO validation state (spdif_rx_read_fifo_live() returns
+// in-flight DMA words before block-end sync/parity verification).
+//   - Single-pass sync + even-parity check on every stereo pair eliminates both
+//     0 dBFS rate-change/unlock pops and live-FIFO double-read TOCTOU.
+//   - Permissive on IEC 60958 Validity bit (V) to match pico_spdif_rx and avoid
+//     muting consumer PCM sources that assert V=1.
+//   - Requires 16 consecutive clean frames before fading back in over 16 frames.
+#define SPDIF_CLEAN_HOLD_FRAMES   16u
+#define SPDIF_CLEAN_FADE_FRAMES   16u
+#define SPDIF_CLEAN_READY_STREAK  (SPDIF_CLEAN_HOLD_FRAMES + SPDIF_CLEAN_FADE_FRAMES)
+static uint8_t spdif_clean_streak = 0;
+#if PICO_RP2350
+static float spdif_last_l = 0.0f;
+static float spdif_last_r = 0.0f;
+#else
+static int32_t spdif_last_l = 0;
+static int32_t spdif_last_r = 0;
+#endif
+
+static inline bool spdif_pair_valid(uint32_t wl, uint32_t wr) {
+    if (((wl & 0xFu) != 0xBu && (wl & 0xFu) != 0xFu) || (wr & 0xFu) != 0x7u)
+        return false;
+    uint32_t vl = wl & 0xFFFFFFF0u;
+    uint32_t vr = wr & 0xFFFFFFF0u;
+    vl ^= vl >> 1; vl ^= vl >> 2; vl = (vl & 0x11111111u) * 0x11111111u;
+    vr ^= vr >> 1; vr ^= vr >> 2; vr = (vr & 0x11111111u) * 0x11111111u;
+    return ((vl | vr) & (1u << 28)) == 0u;
+}
 
 // ============================================================================
 // RATE MAPPING
@@ -219,6 +250,9 @@ void spdif_input_start(void) {
     if (!spdif_trim_held) input_servo_reset();
     spdif_trim_held = false;
     lock_debounced = false;
+    spdif_clean_streak = 0;
+    spdif_last_l = 0;
+    spdif_last_r = 0;
 
     printf("SPDIF RX: started on GPIO %u\n", spdif_active_data_pin);
 }
@@ -280,16 +314,23 @@ bool spdif_input_check_rate_change(void) {
 
 void spdif_input_discard_queued(void) {
     if (spdif_state != SPDIF_INPUT_LOCKED) return;
-    uint32_t left = spdif_rx_get_fifo_count_live() & ~1u;
-    uint32_t *buf;
-    while (left) {   // at most two reads: the FIFO wraps once
-        uint32_t n = spdif_rx_read_fifo_live(&buf, left);
-        if (n == 0) break;
-        left -= n;
+    // Drain up to 4 passes so a full FIFO + in-flight tail (which caps each
+    // count query at SPDIF_RX_FIFO_SIZE) is flushed all the way to live tail.
+    for (int pass = 0; pass < 4; pass++) {
+        uint32_t left = spdif_rx_get_fifo_count_live() & ~1u;
+        if (left == 0) break;
+        uint32_t *buf;
+        while (left) {   // at most two reads per pass: the FIFO wraps once
+            uint32_t n = spdif_rx_read_fifo_live(&buf, left);
+            if (n == 0) break;
+            left -= n;
+        }
     }
+    spdif_last_l = 0;
+    spdif_last_r = 0;
 }
 
-DSP_TIME_CRITICAL
+DSP_TIME_CRITICAL __attribute__((optimize("Os")))
 uint32_t spdif_input_poll(void) {
     if (spdif_state == SPDIF_INPUT_INACTIVE)
         return 0;
@@ -302,6 +343,9 @@ uint32_t spdif_input_poll(void) {
         spdif_rx_detected_rate = 0;
         servo_tick_last_us = time_us_32();
         lock_debounced = false;
+        spdif_clean_streak = 0;
+        spdif_last_l = 0;
+        spdif_last_r = 0;
         // Muting is handled by the main loop (sets preset_loading flag)
         return 0;
     }
@@ -335,6 +379,9 @@ uint32_t spdif_input_poll(void) {
         servo_meas_arm();
         lock_time_us = time_us_32();
         lock_debounced = false;
+        spdif_clean_streak = 0;
+        spdif_last_l = 0;
+        spdif_last_r = 0;
 
         // Rate change will be handled by main loop via spdif_input_check_rate_change()
         return 0;
@@ -343,6 +390,13 @@ uint32_t spdif_input_poll(void) {
     // --- Only process audio when locked ---
     if (spdif_state != SPDIF_INPUT_LOCKED)
         return 0;
+
+#ifdef DSPI_KARAOKE_3A
+    // If standalone 3.5mm fallback is still active, let input_service_handshakes()
+    // cleanly tear it down before Optical-locked blocks resume.
+    if (karaoke_mic_is_fallback_active())
+        return 0;
+#endif
 
     if (!lock_debounced) {
         if (time_us_32() - lock_time_us < LOCK_DEBOUNCE_US) return 0;
@@ -387,32 +441,97 @@ uint32_t spdif_input_poll(void) {
         uint32_t n = spdif_rx_read_fifo_live(&buf, need - got);
         if (n == 0) break;  // Underrun or wrap boundary
 
-        for (uint32_t i = 0; i + 1 < n; i += 2) {
-            // Extract 24-bit signed audio from SPDIF word format:
-            // bits[27:4] = 24-bit audio, bits[31:28] = VUCP
-            // Shift left 4 to sign-extend into int32 full-scale
-            int32_t raw_l = (int32_t)((buf[i]     & 0x0FFFFFF0u) << 4);
-            int32_t raw_r = (int32_t)((buf[i + 1] & 0x0FFFFFF0u) << 4);
-
+        // Single-pass live-FIFO validate + decode: each word is read once from
+        // the DMA ring (zero TOCTOU). If any pair fails sync/parity (or n is odd),
+        // roll back the whole chunk to a smooth decay to zero.
+        uint32_t chunk_start = sample_idx;
+        uint32_t pairs = n >> 1u;
+        bool chunk_ok = ((n & 1u) == 0u);
 #if PICO_RP2350
-            // Float: int32 full-scale → [-1.0, 1.0] with preamp
-            buf_l[sample_idx] = (float)raw_l * inv_2147483648 * preamp_l;
-            buf_r[sample_idx] = (float)raw_r * inv_2147483648 * preamp_r;
+        float saved_l = spdif_last_l;
+        float saved_r = spdif_last_r;
 #else
-            // Q28: int32 full-scale >> 2 -> Q28, then apply preamp.
-            // Matches the RP2040 USB 24-bit path (net 24-bit sample << 6),
-            // so the later Q28 -> int24 output shift preserves unity gain.
-            int32_t q28_l = raw_l >> 2;
-            int32_t q28_r = raw_r >> 2;
-            buf_l[sample_idx] = fast_mul_q28(q28_l, preamp_l);
-            buf_r[sample_idx] = fast_mul_q28(q28_r, preamp_r);
+        int32_t saved_l = spdif_last_l;
+        int32_t saved_r = spdif_last_r;
 #endif
-            sample_idx++;
+        if (chunk_ok) {
+            for (uint32_t i = 0; i < pairs; i++) {
+                uint32_t wl = buf[i * 2u];
+                uint32_t wr = buf[i * 2u + 1u];
+                if (!spdif_pair_valid(wl, wr)) {
+                    chunk_ok = false;
+                    break;
+                }
+                int32_t raw_l = (int32_t)((wl & 0x0FFFFFF0u) << 4);
+                int32_t raw_r = (int32_t)((wr & 0x0FFFFFF0u) << 4);
+#if PICO_RP2350
+                float sl = (float)raw_l * inv_2147483648 * preamp_l;
+                float sr = (float)raw_r * inv_2147483648 * preamp_r;
+                if (spdif_clean_streak < SPDIF_CLEAN_READY_STREAK) {
+                    spdif_clean_streak++;
+                    if (spdif_clean_streak <= SPDIF_CLEAN_HOLD_FRAMES) {
+                        sl = spdif_last_l * 0.75f;
+                        sr = spdif_last_r * 0.75f;
+                    } else {
+                        float g = (float)(spdif_clean_streak - SPDIF_CLEAN_HOLD_FRAMES) *
+                                  (1.0f / (float)SPDIF_CLEAN_FADE_FRAMES);
+                        sl *= g;
+                        sr *= g;
+                    }
+                }
+                spdif_last_l = sl;
+                spdif_last_r = sr;
+                buf_l[chunk_start + i] = sl;
+                buf_r[chunk_start + i] = sr;
+#else
+                int32_t sl = fast_mul_q28(raw_l >> 2, preamp_l);
+                int32_t sr = fast_mul_q28(raw_r >> 2, preamp_r);
+                if (spdif_clean_streak < SPDIF_CLEAN_READY_STREAK) {
+                    spdif_clean_streak++;
+                    if (spdif_clean_streak <= SPDIF_CLEAN_HOLD_FRAMES) {
+                        sl = (spdif_last_l >> 2) * 3;
+                        sr = (spdif_last_r >> 2) * 3;
+                    } else {
+                        int32_t step = (int32_t)(spdif_clean_streak - SPDIF_CLEAN_HOLD_FRAMES);
+                        sl = (sl >> 4) * step;
+                        sr = (sr >> 4) * step;
+                    }
+                }
+                spdif_last_l = sl;
+                spdif_last_r = sr;
+                buf_l[chunk_start + i] = sl;
+                buf_r[chunk_start + i] = sr;
+#endif
+            }
         }
+
+        if (!chunk_ok) {
+            spdif_clean_streak = 0;
+            spdif_last_l = saved_l;
+            spdif_last_r = saved_r;
+            for (uint32_t i = 0; i < pairs; i++) {
+#if PICO_RP2350
+                spdif_last_l *= 0.75f;
+                spdif_last_r *= 0.75f;
+#else
+                spdif_last_l = (spdif_last_l >> 2) * 3;
+                spdif_last_r = (spdif_last_r >> 2) * 3;
+#endif
+                buf_l[chunk_start + i] = spdif_last_l;
+                buf_r[chunk_start + i] = spdif_last_r;
+            }
+        }
+
+        sample_idx += pairs;
         got += n;
     }
 
     if (sample_idx > 0) {
+#ifdef DSPI_KARAOKE_3A
+        karaoke_mic_fill_input_bufs(sample_idx);
+        uint32_t eff_rate = (spdif_rx_detected_rate != 0) ? spdif_rx_detected_rate : audio_state.freq;
+        karaoke_usb_mix_fill_input_bufs(sample_idx, eff_rate);
+#endif
         process_input_block(sample_idx);
     }
 

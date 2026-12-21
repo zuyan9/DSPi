@@ -213,6 +213,15 @@ LOOPBACK_EXTRA = [
     ("lb_driver_xfer_cb", True),
 ]
 
+KARAOKE_EXTRA = [
+    ("karaoke_mic_fill_input_bufs", False),
+    ("karaoke_mic_poll_standalone", False),
+    ("karaoke_mic_is_fallback_active", False),
+    ("karaoke_usb_mix_push_packet", False),
+    ("karaoke_usb_mix_fill_input_bufs", False),
+    ("karaoke_usb_mix_notify_stop", False),
+]
+
 # Core-1 roots for the literal-pool scan (Check B2).
 CORE1_ROOTS = ["pdm_core1_entry", "pdm_processing_loop", "eq_worker_loop"]
 
@@ -249,18 +258,23 @@ def in_flash(a):
 
 def detect_platform(path):
     p = path.lower()
-    if "rp2350" in p:
+    if "rp2350" in p or "karaoke" in p or "xiao" in p:
         return "rp2350"
     return "rp2040"  # default; build-rp2040 and build-rp2040-loopback both land here
 
 def is_loopback(path):
     return "loopback" in path.lower()
 
-def hot_list(platform, loopback):
+def is_karaoke(path):
+    return "karaoke" in path.lower()
+
+def hot_list(platform, loopback, karaoke=False):
     entries = list(COMMON)
     entries += RP2350_EXTRA if platform == "rp2350" else RP2040_EXTRA
     if loopback:
         entries += LOOPBACK_EXTRA
+    if karaoke:
+        entries += KARAOKE_EXTRA
     return entries
 
 def run(cmd):
@@ -381,6 +395,7 @@ def load_sections(elf):
 def check_elf(elf, baseline):
     platform = detect_platform(elf)
     loopback = is_loopback(elf)
+    karaoke = is_karaoke(elf)
     lines = []
     fails = warns = 0
 
@@ -391,7 +406,7 @@ def check_elf(elf, baseline):
 
     syms = load_symbols(elf)
     funcs, starts = parse_disasm(elf)
-    entries = hot_list(platform, loopback)
+    entries = hot_list(platform, loopback, karaoke)
 
     # --- Check A: hot symbols in RAM ---------------------------------------
     lines.append("[Check A] hot symbols must be RAM-resident")

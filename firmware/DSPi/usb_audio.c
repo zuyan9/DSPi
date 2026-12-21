@@ -50,6 +50,8 @@
 #include "usb_feedback_controller.h"
 #include "vendor_commands.h"
 #include "audio_input.h"
+#include "karaoke_mic.h"
+#include "karaoke_usb_mix.h"
 #include "lg_sound_sync.h"
 #include "loopback.h"   // DSPI_LOOPBACK capture driver (self-guarded; empty otherwise)
 
@@ -59,7 +61,11 @@
 // GLOBALS
 // ----------------------------------------------------------------------------
 
+#ifdef DSPI_KARAOKE_3A
+volatile AudioState audio_state = { .freq = 48000 };
+#else
 volatile AudioState audio_state = { .freq = 44100 };
+#endif
 volatile bool bypass_master_eq = false;
 volatile SystemStatusPacket global_status = {0};
 
@@ -73,7 +79,14 @@ volatile bool bulk_params_pending = false;
 
 // UAC1 endpoint state is retained while USB is a decorative, inactive source;
 // audio_state.freq remains the rate actually applied to the live pipeline.
+#ifdef DSPI_KARAOKE_3A
+static volatile uint32_t usb_selected_rate = 48000u;
+static volatile uint32_t usb_nominal_fb_10_14 = ((uint64_t)48000u << 14) / 1000u;
+static volatile float    uac1_usb_mix_gain = 1.0f;
+#else
 static volatile uint32_t usb_selected_rate = 44100u;
+static volatile uint32_t usb_nominal_fb_10_14 = ((uint64_t)44100u << 14) / 1000u;
+#endif
 
 uint32_t usb_audio_get_selected_rate(void) {
     return usb_selected_rate;
@@ -83,7 +96,12 @@ uint32_t usb_audio_get_selected_rate(void) {
 // pipeline when USB currently owns it.  The main loop performs the retune.
 static void usb_audio_set_selected_rate(uint32_t rate) {
     usb_selected_rate = rate;
-    if (active_input_source != INPUT_SOURCE_USB || rate == audio_state.freq) return;
+    usb_nominal_fb_10_14 = (uint32_t)(((uint64_t)rate << 14) / 1000u);
+    if (active_input_source != INPUT_SOURCE_USB) {
+        feedback_10_14 = usb_nominal_fb_10_14;
+        return;
+    }
+    if (rate == audio_state.freq) return;
 
     pending_rate = rate;
     __dmb();
@@ -209,8 +227,13 @@ volatile float global_preamp_linear[NUM_INPUT_CHANNELS]   = {[0 ... NUM_INPUT_CH
 // startup and preset_boot_load (which overwrites all three); kept consistent
 // with the dB field so nothing briefly mismatches.
 volatile float master_volume_db       = MASTER_VOL_DEFAULT_DB;
+#ifdef DSPI_KARAOKE_3A
+volatile float master_volume_linear   = 1.0f;
+volatile int32_t master_volume_q15    = 32768;
+#else
 volatile float master_volume_linear   = 0.1f;
 volatile int32_t master_volume_q15    = 3277;
+#endif
 
 // Vendor-channel user mute.  See header for the semantic split between this
 // and audio_state.mute (UAC1 mute).  Default false at boot — the device should
@@ -286,6 +309,28 @@ void get_default_channel_name(int ch, uint8_t input_source,
     if (ch < 0 || ch >= NUM_CHANNELS) return;
 
     if (ch < NUM_INPUT_CHANNELS) {
+#ifdef DSPI_KARAOKE_3A
+        if (input_source_is_spdif(input_source) || input_source == INPUT_SOURCE_USB) {
+            if (ch == KARAOKE_MIC_INPUT_CH) {
+                strncpy(buf, "3.5mm In", PRESET_NAME_LEN - 1);
+                return;
+            }
+            if (ch == KARAOKE_MIC_AUX_CH) {
+                strncpy(buf, "3.5mm Aux", PRESET_NAME_LEN - 1);
+                return;
+            }
+        }
+        if (input_source_is_spdif(input_source)) {
+            if (ch == KARAOKE_USB_MIX_CH_L) {
+                strncpy(buf, "USB Mix L", PRESET_NAME_LEN - 1);
+                return;
+            }
+            if (ch == KARAOKE_USB_MIX_CH_R) {
+                strncpy(buf, "USB Mix R", PRESET_NAME_LEN - 1);
+                return;
+            }
+        }
+#endif
         // Input channel names follow each source's natural model:
         //   USB   - discrete channels: "USB 1" .. "USB 8".  A USB stream's
         //           channels are independent, not stereo pairs, so they are
@@ -416,9 +461,25 @@ void update_user_volume(float db) {
 
     int32_t vol = (int32_t)v + (int32_t)CENTER_VOLUME_INDEX * 256;
     if (vol < 0) vol = 0;
-    int32_t hi = ((int32_t)CENTER_VOLUME_INDEX + 1) * 256 - 1;
+    int32_t hi = (int32_t)CENTER_VOLUME_INDEX * 256;
     if (vol > hi) vol = hi;
-    apply_vol_index_to_audio((uint8_t)((uint32_t)vol >> 8u));
+    uint8_t loud_idx = (db <= -(float)CENTER_VOLUME_INDEX)
+                           ? 0u
+                           : (uint8_t)(((uint32_t)vol + 128u) >> 8u);
+    if (loud_idx > CENTER_VOLUME_INDEX) loud_idx = CENTER_VOLUME_INDEX;
+    apply_vol_index_to_audio(loud_idx);
+
+    // Fractional-dB precision on audio_state.vol_mul (15-bit Q15, ~0.004 dB at
+    // top of scale): eliminates 1-dB staircase / dead clicks on perceptual volume
+    // curves (e.g. LG Sound Sync) while keeping loudness keyed to nearest dB.
+    if (db <= -(float)CENTER_VOLUME_INDEX) {
+        audio_state.vol_mul = 0;
+    } else {
+        int32_t mul = (int32_t)lrintf(32768.0f * powf(10.0f, db * (1.0f / 20.0f)));
+        if (mul < 1) mul = 1;
+        if (mul > 32768) mul = 32768;
+        audio_state.vol_mul = (uint16_t)mul;
+    }
 
     // Invalidate LG Sound Sync's apply cache.  Without this, if LG is locked
     // on SPDIF and its TV-decoded vol_index happens to match what we just
@@ -529,6 +590,16 @@ void apply_vol_index_to_audio(uint8_t vol_index) {
 }
 
 bool audio_set_volume(int16_t volume) {
+#ifdef DSPI_KARAOKE_3A
+    // Always track host UAC1 volume for Karaoke USB mix so switching USB -> SPDIF
+    // never leaves uac1_usb_mix_gain stale at a pre-switch level.
+    {
+        int32_t v = (int32_t)volume + (int32_t)CENTER_VOLUME_INDEX * 256;
+        if (v < 0) v = 0;
+        if (v >= (CENTER_VOLUME_INDEX + 1) * 256) v = (CENTER_VOLUME_INDEX + 1) * 256 - 1;
+        uac1_usb_mix_gain = (float)db_to_vol[(uint8_t)(((uint16_t)v) >> 8u)] * (1.0f / 32768.0f);
+    }
+#endif
     // Host volume is inert on non-USB inputs: park it for GET_CUR round-trips
     // and for audio_thaw_host_volume() on the next switch to USB.
     if (active_input_source != INPUT_SOURCE_USB) {
@@ -647,6 +718,9 @@ static void __not_in_flash_func(process_audio_packet)(const uint8_t *data, uint1
         sync_started = false;
         total_samples_produced = 0;
         pipeline_reset_cpu_metering();
+#ifdef DSPI_KARAOKE_3A
+        karaoke_mic_reanchor();
+#endif
     }
     last_packet_time_us = now_us;
     if (!sync_started) {
@@ -768,6 +842,12 @@ static void __not_in_flash_func(process_audio_packet)(const uint8_t *data, uint1
     }
 #endif
 
+#ifdef DSPI_KARAOKE_3A
+    if (channels <= NUM_STEREO_INPUTS) {
+        karaoke_mic_fill_input_bufs(sample_count);
+    }
+#endif
+
     process_input_block(sample_count);
 }
 
@@ -838,6 +918,7 @@ static struct {
     uint8_t cur_alt;         // Current AS alt setting (0..6 on RP2350, 0..2 on RP2040)
     bool    ep_data_open;
     bool    ep_fb_open;
+    bool    ep_fb_armed;
     bool    notify_ep_open;  // Interrupt IN EP 0x83 on the vendor interface
     // Deferred SET_CUR context (captured at SETUP, applied at DATA)
     uint8_t pending_cs;
@@ -911,10 +992,14 @@ static void uac1_driver_reset(uint8_t rhport) {
     (void)rhport;
     uac1.ep_data_open = false;
     uac1.ep_fb_open = false;
+    uac1.ep_fb_armed = false;
     uac1.notify_ep_open = false;
     uac1.cur_alt = 0;
     uac1.vendor_itf = 0xFF;
     usb_audio_alt_set = 0;
+#ifdef DSPI_KARAOKE_3A
+    karaoke_usb_mix_notify_stop();
+#endif
 
     // Clear any pending notifications — they would be stale post-reset.
     notify_reset_queue();
@@ -1029,8 +1114,13 @@ static inline void uac1_arm_data_out(uint8_t rhport) {
 
 // Arm a fresh feedback IN xfer with the current 10.14 feedback value.
 static inline void uac1_arm_feedback(uint8_t rhport) {
-    uint32_t fb = feedback_10_14;
-    if (fb == 0) fb = nominal_feedback_10_14;
+    uint32_t fb;
+    if (active_input_source != INPUT_SOURCE_USB) {
+        fb = usb_nominal_fb_10_14;
+    } else {
+        fb = feedback_10_14;
+        if (fb == 0) fb = nominal_feedback_10_14;
+    }
     ep_fb_buf[0] = (uint8_t)(fb & 0xFF);
     ep_fb_buf[1] = (uint8_t)((fb >> 8) & 0xFF);
     ep_fb_buf[2] = (uint8_t)((fb >> 16) & 0xFF);
@@ -1040,7 +1130,7 @@ static inline void uac1_arm_feedback(uint8_t rhport) {
 
 // Open isochronous endpoints for the specified alt (1..6 on RP2350, 1..2 else).
 static bool uac1_open_stream_eps(uint8_t rhport, uint8_t alt) {
-#if PICO_RP2350
+#if PICO_RP2350 && !DSPI_USB_STEREO_ONLY
     if (alt < 1 || alt > 6) return false;   // alts 3..6 = multichannel input
 #else
     if (alt != 1 && alt != 2) return false;
@@ -1082,7 +1172,20 @@ static bool uac1_open_stream_eps(uint8_t rhport, uint8_t alt) {
     uac1.ep_fb_open = true;
 
     uac1_arm_data_out(rhport);
+#ifdef DSPI_KARAOKE_3A
+    // Defer arming EP 0x82 until SET_CUR(SAMPLING_FREQ) or the first OUT packet
+    // arrives so Windows never reads a previous rate's feedback (e.g. 44.1 on
+    // a 48 kHz open) without needing an unsafe mid-stream EP stall/re-arm.
+    if (active_input_source != INPUT_SOURCE_USB) {
+        uac1.ep_fb_armed = false;
+    } else {
+        uac1.ep_fb_armed = true;
+        uac1_arm_feedback(rhport);
+    }
+#else
+    uac1.ep_fb_armed = true;
     uac1_arm_feedback(rhport);
+#endif
     return true;
 }
 
@@ -1165,13 +1268,14 @@ static void uac1_close_stream_eps(uint8_t rhport) {
     if (uac1.ep_fb_open) {
         usbd_edpt_close(rhport, AUDIO_IN_ENDPOINT);
         uac1.ep_fb_open = false;
+        uac1.ep_fb_armed = false;
     }
 }
 
 // Apply a new AS alt setting.  Alts: 0 = zero-bw; 1 = 2ch/16; 2 = 2ch/24;
 // and (RP2350 only) 3/4/5 = 4/6/8ch 16-bit, 6 = 4ch 24-bit (all 48 kHz).
 static bool uac1_apply_alt(uint8_t rhport, uint8_t alt) {
-#if PICO_RP2350
+#if PICO_RP2350 && !DSPI_USB_STEREO_ONLY
     if (alt > 6) return false;   // alts 3..6 = multichannel input (RP2350 only)
 #else
     if (alt > 2) return false;
@@ -1187,7 +1291,7 @@ static bool uac1_apply_alt(uint8_t rhport, uint8_t alt) {
     uint8_t  new_bit_depth = (alt == 2 || alt == 6) ? 24 : 16;
     uint8_t  new_channels;
     switch (alt) {
-#if PICO_RP2350
+#if PICO_RP2350 && !DSPI_USB_STEREO_ONLY
         case 3:
         case 6:  new_channels = 4; break;
         case 4:  new_channels = 6; break;
@@ -1268,13 +1372,26 @@ static bool uac1_apply_alt(uint8_t rhport, uint8_t alt) {
             __dmb();
         }
         // Open (or reopen if bit-depth changed) isochronous endpoints.
+#ifdef DSPI_KARAOKE_3A
+        if (active_input_source != INPUT_SOURCE_USB) {
+            feedback_10_14 = usb_nominal_fb_10_14;
+        }
+#endif
         uac1_close_stream_eps(rhport);
         if (!uac1_open_stream_eps(rhport, alt)) return false;
     } else {
         uac1_close_stream_eps(rhport);
         if (prev_alt > 0) {
             fb_ctrl_stream_stop(&fb_ctrl);
+#ifdef DSPI_KARAOKE_3A
+            feedback_10_14 = (active_input_source == INPUT_SOURCE_USB)
+                                 ? nominal_feedback_10_14 : usb_nominal_fb_10_14;
+            if (input_source_is_spdif(active_input_source)) {
+                karaoke_usb_mix_notify_stop();
+            }
+#else
             feedback_10_14 = nominal_feedback_10_14;
+#endif
         }
     }
     return true;
@@ -1479,6 +1596,14 @@ static bool uac1_driver_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_cont
                     return false;
                 }
                 usb_audio_set_selected_rate(new_freq);
+#ifdef DSPI_KARAOKE_3A
+                // Lazily arm EP 0x82 once the host has committed new_freq (if not
+                // already armed) — zero EP stall, zero DCD queue races.
+                if (uac1.ep_fb_open && !uac1.ep_fb_armed) {
+                    uac1.ep_fb_armed = true;
+                    uac1_arm_feedback(rhport);
+                }
+#endif
             }
         }
         uac1.pending_recipient = 0;
@@ -1514,9 +1639,25 @@ static bool __not_in_flash_func(uac1_driver_xfer_cb)(uint8_t rhport, uint8_t ep_
             // In SPDIF mode the ring would never be drained, every push past
             // the 4-slot ring fill would bump overrun_count for no reason,
             // and (more importantly) the data would be discarded anyway.
-            if (active_input_source == INPUT_SOURCE_USB) {
-                usb_audio_ring_push(&audio_ring, ep_out_buf,
-                                    xferred_bytes > 0xFFFFu ? 0xFFFFu : (uint16_t)xferred_bytes);
+            if (uac1.ep_data_open) {
+                if (active_input_source == INPUT_SOURCE_USB) {
+                    usb_audio_ring_push(&audio_ring, ep_out_buf,
+                                        xferred_bytes > 0xFFFFu ? 0xFFFFu : (uint16_t)xferred_bytes);
+                }
+#ifdef DSPI_KARAOKE_3A
+                else if (input_source_is_spdif(active_input_source) &&
+                         usb_input_channels == NUM_STEREO_INPUTS) {
+                    float gain = audio_state.mute ? 0.0f : uac1_usb_mix_gain;
+                    karaoke_usb_mix_push_packet(ep_out_buf,
+                                                xferred_bytes > 0xFFFFu ? 0xFFFFu : (uint16_t)xferred_bytes,
+                                                usb_input_bit_depth, usb_selected_rate, gain);
+                }
+                // Fallback arm if the host resumed streaming without sending SET_CUR
+                if (uac1.ep_fb_open && !uac1.ep_fb_armed) {
+                    uac1.ep_fb_armed = true;
+                    uac1_arm_feedback(rhport);
+                }
+#endif
             }
         }
         // Re-arm regardless of this frame's success — iso transfers fail-open.
@@ -1589,13 +1730,10 @@ static void __not_in_flash_func(uac1_driver_sof)(uint8_t rhport, uint32_t frame_
                        (output_ring_target_frames << 16) / SLOT_FILL_FRAMES_PER_BUCKET);
 
     if (active_input_source != INPUT_SOURCE_USB) {
-        // In non-USB modes the host's stream is decorative.  Output DMA can
-        // be transiently stalled (SPDIF prefill window, lock loss) which
-        // would let the servo emit zero/garbage feedback values — Windows
-        // usbaudio.sys treats catastrophic feedback drift as a device fault
-        // and resets the device (which also drops the bulk Console pipe).
-        // Force exact nominal feedback while non-USB.
-        feedback_10_14 = nominal_feedback_10_14;
+        // In non-USB modes the host's stream is decorative (or mixed via ASRC on
+        // Karaoke 3A). Send exact nominal feedback for the USB endpoint's own
+        // selected rate so Windows stays happy even when Optical runs a different Fs.
+        feedback_10_14 = usb_nominal_fb_10_14;
     } else {
         uint32_t fb_10_14 = fb_ctrl_get_10_14(&fb_ctrl);
         if (fb_10_14) feedback_10_14 = fb_10_14;
@@ -1723,6 +1861,23 @@ static void matrix_init_defaults(void) {
     matrix_mixer.crosspoints[1][1].gain_db = 0.0f;
     matrix_mixer.crosspoints[1][1].gain_linear = 1.0f;
 
+#ifdef DSPI_KARAOKE_3A
+    // Mix mono ES8311 3.5mm input (Input 2) into both Out 1 (L) and Out 2 (R)
+    matrix_mixer.crosspoints[KARAOKE_MIC_INPUT_CH][0].enabled = 1;
+    matrix_mixer.crosspoints[KARAOKE_MIC_INPUT_CH][0].gain_db = 0.0f;
+    matrix_mixer.crosspoints[KARAOKE_MIC_INPUT_CH][0].gain_linear = 1.0f;
+    matrix_mixer.crosspoints[KARAOKE_MIC_INPUT_CH][1].enabled = 1;
+    matrix_mixer.crosspoints[KARAOKE_MIC_INPUT_CH][1].gain_db = 0.0f;
+    matrix_mixer.crosspoints[KARAOKE_MIC_INPUT_CH][1].gain_linear = 1.0f;
+    // Mix on-demand USB Audio L/R (Inputs 4 & 5, active only while USB streams)
+    matrix_mixer.crosspoints[KARAOKE_USB_MIX_CH_L][0].enabled = 1;
+    matrix_mixer.crosspoints[KARAOKE_USB_MIX_CH_L][0].gain_db = 0.0f;
+    matrix_mixer.crosspoints[KARAOKE_USB_MIX_CH_L][0].gain_linear = 1.0f;
+    matrix_mixer.crosspoints[KARAOKE_USB_MIX_CH_R][1].enabled = 1;
+    matrix_mixer.crosspoints[KARAOKE_USB_MIX_CH_R][1].gain_db = 0.0f;
+    matrix_mixer.crosspoints[KARAOKE_USB_MIX_CH_R][1].gain_linear = 1.0f;
+#endif
+
     // Enable first stereo pair only by default
     matrix_mixer.outputs[0].enabled = 1;
     matrix_mixer.outputs[0].gain_linear = 1.0f;
@@ -1793,7 +1948,14 @@ void usb_sound_card_init(void) {
     // Initialize DSP
     dsp_init_default_filters();
     dsp_recalculate_all_filters(48000.0f);
+#ifdef DSPI_KARAOKE_3A
+    // Booting directly into SPDIF input causes audio_set_volume() to park host
+    // volume without setting audio_state.vol_mul; initialize unity gain explicitly.
+    audio_state.volume = DEFAULT_VOLUME;
+    apply_vol_index_to_audio(CENTER_VOLUME_INDEX);
+#else
     audio_set_volume(DEFAULT_VOLUME);
+#endif
     rate_change_pending = true;
     pending_rate = audio_state.freq;
 

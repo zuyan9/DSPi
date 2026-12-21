@@ -13,6 +13,8 @@
 #include "audio_input.h"
 #include "spdif_input.h"
 #include "i2s_input.h"
+#include "karaoke_mic.h"
+#include "karaoke_usb_mix.h"
 #include "config.h"
 #include "dsp_pipeline.h"
 #include "crossover.h"
@@ -273,14 +275,24 @@ void pipeline_reset_cpu_metering(void) {
 // RAM-resident so process_input_block() can call it without an XIP stall.
 uint8_t __not_in_flash_func(active_input_channel_count)(void) {
     int n;
-    if (active_input_source == INPUT_SOURCE_USB)
+    if (active_input_source == INPUT_SOURCE_USB) {
+#ifdef DSPI_KARAOKE_3A
+        n = (usb_input_channels < KARAOKE_ACTIVE_INPUT_CHS)
+                ? KARAOKE_ACTIVE_INPUT_CHS : usb_input_channels;
+#else
         n = usb_input_channels;
-    else if (active_input_source == INPUT_SOURCE_I2S)
+#endif
+    } else if (active_input_source == INPUT_SOURCE_I2S)
         n = i2s_input_channels;
     else if (active_input_source == INPUT_SOURCE_ADAT)
         n = 8;                            // ADAT is always 8 channels
-    else
+    else {
+#ifdef DSPI_KARAOKE_3A
+        n = KARAOKE_SPDIF_ACTIVE_CHS;     // Optical L/R (0/1) + 3.5mm (2) + on-demand USB L/R (4/5)
+#else
         n = NUM_STEREO_INPUTS;            // S/PDIF (and any future stereo source)
+#endif
+    }
     if (n > NUM_INPUT_CHANNELS) n = NUM_INPUT_CHANNELS;
     return (uint8_t)n;
 }
@@ -1906,6 +1918,10 @@ void siggen_pump(void) {
         (active_input_source == INPUT_SOURCE_USB && usb_audio_stream_active()) ||
         (input_source_is_spdif(active_input_source) &&
          spdif_input_get_state() == SPDIF_INPUT_LOCKED) ||
+#ifdef DSPI_KARAOKE_3A
+        (input_source_is_spdif(active_input_source) &&
+         karaoke_mic_is_fallback_active()) ||
+#endif
         (active_input_source == INPUT_SOURCE_I2S &&
          i2s_input_get_state() == I2S_INPUT_RUNNING);
     if (streaming) return;

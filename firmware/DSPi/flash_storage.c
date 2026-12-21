@@ -31,6 +31,8 @@
 #include "config.h"
 #include "audio_input.h"
 #include "spdif_input.h"
+#include "karaoke_mic.h"
+#include "karaoke_usb_mix.h"
 #include "dsp_pipeline.h"
 #include "crossover.h"
 #include "flash_clkdiv.h"
@@ -1821,7 +1823,9 @@ static int flash_program_staged(uint32_t offset, size_t len) {
     // Re-seed USB feedback controller after ~45ms interrupt blackout
     // (see preset_bugfix.md for details)
     fb_ctrl_reset(&fb_ctrl, nominal_feedback_10_14 << 2);
-    feedback_10_14 = nominal_feedback_10_14;
+    if (active_input_source == INPUT_SOURCE_USB) {
+        feedback_10_14 = nominal_feedback_10_14;
+    }
 
     // Re-arm mute across the restart that completes every flash write.
     preset_mute_counter = flash_mute_hold_samples();
@@ -2962,6 +2966,14 @@ static void dir_sanitize_limiter(void) {
             c->out[k].threshold_db = LIMITER_DEFAULT_THRESHOLD;
             c->out[k].release_ms   = LIMITER_DEFAULT_RELEASE;
         }
+#ifdef DSPI_KARAOKE_3A
+        for (int k = 0; k < 2 && k < FLASH_LIMITER_OUTPUTS; k++) {
+            c->out[k].enabled      = 1;
+            c->out[k].link_group   = 1;
+            c->out[k].threshold_db = -0.5f;
+            c->out[k].release_ms   = 100.0f;
+        }
+#endif
         return;
     }
     for (int k = 0; k < FLASH_LIMITER_OUTPUTS; k++) {
@@ -3069,6 +3081,9 @@ static bool io_pin_valid(uint8_t pin) {
     // boot the interfaces are not yet up, so stored audio pins win and a
     // colliding control config stays down (visible via 0xF9).
     if (uart_ctrl_owns_pin(pin) || i2c_ctrl_owns_pin(pin)) return false;
+#ifdef DSPI_KARAOKE_3A
+    if (karaoke_mic_owns_pin(pin)) return false;
+#endif
 #ifdef DSPI_PLATFORM_PINS
     bool valid = dspi_platform_pin_valid(DSPI_PIN_FN_ANY, pin);
 #else
@@ -4612,7 +4627,9 @@ uint8_t preset_delete(uint8_t slot) {
 
     // Re-seed feedback controller after interrupt blackout
     fb_ctrl_reset(&fb_ctrl, nominal_feedback_10_14 << 2);
-    feedback_10_14 = nominal_feedback_10_14;
+    if (active_input_source == INPUT_SOURCE_USB) {
+        feedback_10_14 = nominal_feedback_10_14;
+    }
     preset_mute_counter = flash_mute_hold_samples();
     preset_loading = true;
 
@@ -5135,6 +5152,22 @@ static void apply_factory_defaults(void) {
     matrix_mixer.crosspoints[1][1].enabled = 1;
     matrix_mixer.crosspoints[1][1].gain_db = 0.0f;
     matrix_mixer.crosspoints[1][1].gain_linear = 1.0f;
+#ifdef DSPI_KARAOKE_3A
+    // Mix mono ES8311 3.5mm input (Input 2) into Optical Out L & R
+    matrix_mixer.crosspoints[KARAOKE_MIC_INPUT_CH][0].enabled = 1;
+    matrix_mixer.crosspoints[KARAOKE_MIC_INPUT_CH][0].gain_db = 0.0f;
+    matrix_mixer.crosspoints[KARAOKE_MIC_INPUT_CH][0].gain_linear = 1.0f;
+    matrix_mixer.crosspoints[KARAOKE_MIC_INPUT_CH][1].enabled = 1;
+    matrix_mixer.crosspoints[KARAOKE_MIC_INPUT_CH][1].gain_db = 0.0f;
+    matrix_mixer.crosspoints[KARAOKE_MIC_INPUT_CH][1].gain_linear = 1.0f;
+    // Mix on-demand USB Audio L/R (Inputs 4 & 5, active only while USB streams)
+    matrix_mixer.crosspoints[KARAOKE_USB_MIX_CH_L][0].enabled = 1;
+    matrix_mixer.crosspoints[KARAOKE_USB_MIX_CH_L][0].gain_db = 0.0f;
+    matrix_mixer.crosspoints[KARAOKE_USB_MIX_CH_L][0].gain_linear = 1.0f;
+    matrix_mixer.crosspoints[KARAOKE_USB_MIX_CH_R][1].enabled = 1;
+    matrix_mixer.crosspoints[KARAOKE_USB_MIX_CH_R][1].gain_db = 0.0f;
+    matrix_mixer.crosspoints[KARAOKE_USB_MIX_CH_R][1].gain_linear = 1.0f;
+#endif
     matrix_mixer.outputs[0].enabled = 1;
     matrix_mixer.outputs[0].gain_linear = 1.0f;
     matrix_mixer.outputs[1].enabled = 1;
@@ -5150,11 +5183,13 @@ static void apply_factory_defaults(void) {
     // IO defaults; INDEPENDENT → device-global value preserved).  Mirrors how
     // master volume is left to apply_master_volume_from_mode().
 
-    // Reset channel names to factory defaults (USB input, all-SPDIF outputs).
-    // The source switch to USB is queued below; pass NULL for output_types so
-    // the function uses its all-SPDIF fallback for naming purposes.
+    // Reset channel names to factory defaults.
     for (int ch = 0; ch < NUM_CHANNELS; ch++)
+#ifdef DSPI_KARAOKE_3A
+        get_default_channel_name(ch, INPUT_SOURCE_SPDIF, NULL, channel_names[ch]);
+#else
         get_default_channel_name(ch, INPUT_SOURCE_USB, NULL, channel_names[ch]);
+#endif
 
     // Volume Leveller
     leveller_config.enabled = LEVELLER_DEFAULT_ENABLED;
@@ -5168,11 +5203,15 @@ static void apply_factory_defaults(void) {
     leveller_update_pending = true;
     leveller_reset_pending = true;
 
-    // Input source: default to USB through the deferred switch handler, never by
-    // writing active_input_source.  Only the handler restores the USB rate and
-    // nominal dividers.  Also retargets an in-flight switch to another source.
-    if (active_input_source != INPUT_SOURCE_USB || input_source_change_pending) {
-        pending_input_source = INPUT_SOURCE_USB;
+    // Input source: default to USB (or Optical S/PDIF on Karaoke 3A) through the
+    // deferred switch handler, never by writing active_input_source directly.
+#ifdef DSPI_KARAOKE_3A
+    const uint8_t default_src = INPUT_SOURCE_SPDIF;
+#else
+    const uint8_t default_src = INPUT_SOURCE_USB;
+#endif
+    if (active_input_source != default_src || input_source_change_pending) {
+        pending_input_source = default_src;
         __dmb();
         input_source_change_pending = true;
     }
