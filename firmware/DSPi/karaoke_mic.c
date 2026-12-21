@@ -117,8 +117,8 @@ static float    mic_last_sample     = 0.0f;
 
 static volatile bool     es8311_detected    = false;
 static volatile uint16_t es8311_chip_id     = 0;
-static volatile uint8_t  es8311_pga_reg     = 0x12u;  // MIC1P-MIC1N, +6 dB analog PGA (higher CMRR, clean to 100% line)
-static volatile uint8_t  es8311_scale_reg   = 0x23u;  // ADC_SYNC=1 + 18 dB digital scale (unity net gain, -6.5 dB less noise)
+static volatile uint8_t  es8311_pga_reg     = 0x16u;  // MIC1P-MIC1N, +18 dB analog PGA (calibrated for mic/aux receivers like Bietrun WXM08)
+static volatile uint8_t  es8311_scale_reg   = 0x24u;  // ADC_SYNC=1 + 24 dB digital scale (ES8311 OSR=16 unity reference; +18 dB net gain)
 static volatile uint8_t  es8311_adc_vol_reg = 0xBFu;  // 0.0 dB ADC digital volume
 
 static volatile uint32_t mic_underruns      = 0;
@@ -126,8 +126,14 @@ static volatile uint32_t mic_overruns       = 0;
 static volatile uint16_t mic_last_fill      = 0;
 
 // Standalone fallback tracking (Optical RX absent/unlocked -> smart wake/standby)
-#define KARAOKE_MIC_WAKE_RAW24      (8388 << 8)   // -60 dBFS in left-aligned 24-bit int32
+// -54 dBFS wake threshold + 8-sample streak sits >13 dB above the -74 dBFS avg
+// (-67 dBFS peak) un-gated idle floor at +18 dB net gain and rejects single-sample
+// EMI pops while waking Optical Out in < 1 ms on soft speech.
+#define KARAOKE_MIC_WAKE_RAW24      (16777 << 8)  // -54 dBFS in left-aligned 24-bit int32
+#define KARAOKE_MIC_WAKE_PEAK       65u           // -54 dBFS in Q15 peak meter
+#define KARAOKE_MIC_WAKE_HITS       8u
 static volatile bool     mic_fallback_active = false;
+static uint8_t           mic_wake_hits       = 0;
 static uint64_t          spdif_unlock_since_us = 0;
 static bool              spdif_unlock_armed    = false;
 
@@ -230,12 +236,13 @@ static bool es8311_probe_and_init(void) {
     ok &= es8311_write_reg(ES8311_REG13_SYS9,    0x40u);  // keep reset default (HP/line driver off)
 
     // Analog input & ADC digital path:
-    //   REG 0x14 = 0x12: MIC1P-MIC1N differential, PGA = +6 dB (higher CMRR vs 0 dB, unclipped to 100% line)
+    //   REG 0x14 = 0x16: MIC1P-MIC1N differential, PGA = +18 dB
     //   REG 0x15 = 0x10: ADC soft ramp = 0.25 dB / 4 LRCK (~9 ms smooth fade on automute open/close)
-    //   REG 0x16 = 0x23: ADC_SYNC=1 (standard audio clock) + 18 dB digital scale (unity net gain)
+    //   REG 0x16 = 0x24: ADC_SYNC=1 (standard audio clock) + 24 dB digital scale (OSR=16 unity -> +18 dB net)
     //   REG 0x17 = 0xBF: ADC digital volume = 0.0 dB (override reset default -95.5 dB!)
     //   REG 0x18 = 0x40: ALC off, hardware idle noise gate (ADC_AUTOMUTE) enabled
-    //   REG 0x1A = 0x74: Automute hold = 341 ms @ 48 kHz (WS=7), gate threshold = -72 dB (NG=4)
+    //   REG 0x1A = 0x76: Automute hold = 341 ms @ 48 kHz (WS=7), gate threshold = -60 dB (NG=6)
+    //                    (clears the -74 dBFS idle floor across 44.1/48/96 kHz without chopping soft vocals)
     //   REG 0x1B = 0xEA: Automute idle attenuation = -28 dB (pushes floor < -100 dBFS) + HPFS1=0x0A
     //   REG 0x1C = 0x6A: ADC EQ bypass + digital DC-offset cancellation HPF enabled
     ok &= es8311_write_reg(ES8311_REG14_SYS10,   es8311_pga_reg);
@@ -244,7 +251,7 @@ static bool es8311_probe_and_init(void) {
     ok &= es8311_write_reg(ES8311_REG17_ADC3,    es8311_adc_vol_reg);
     ok &= es8311_write_reg(ES8311_REG18_ADC4,    0x40u);
     ok &= es8311_write_reg(ES8311_REG19_ADC5,    0x00u);
-    ok &= es8311_write_reg(ES8311_REG1A_ADC6,    0x74u);
+    ok &= es8311_write_reg(ES8311_REG1A_ADC6,    0x76u);
     ok &= es8311_write_reg(ES8311_REG1B_ADC7,    0xEAu);
     ok &= es8311_write_reg(ES8311_REG1C_ADC8,    0x6Au);  // EQ bypass + DC HPF on
 
@@ -476,9 +483,9 @@ uint32_t karaoke_mic_poll_standalone(void) {
     if (max_frames == 0 || avail_frames < min_frames) return 0;
     if (max_frames > AUDIO_BUFFER_SAMPLES) max_frames = AUDIO_BUFFER_SAMPLES;
 
-    // Overrun / lap guard: if a main-loop stall let the ring fill near capacity,
-    // advance cleanly to fresh audio instead of playing lapped DMA words.
-    if (avail_frames > ((KARAOKE_MIC_RING_WORDS >> 1u) - 64u)) {
+    // Overrun / lap guard: keep below KARAOKE_MIC_HIGH_WATER so the shared
+    // consumer below never double-triggers a 128-frame backlog re-anchor.
+    if (avail_frames > KARAOKE_MIC_HIGH_WATER) {
         if (!preset_loading) mic_overruns++;
         mic_rd_word = ((wr & ~1u) - (max_frames * 2u)) & (KARAOKE_MIC_RING_WORDS - 1u);
         avail_frames = max_frames;
@@ -514,6 +521,7 @@ bool DSP_TIME_CRITICAL karaoke_mic_is_fallback_active(void) {
 
 void karaoke_mic_set_fallback_active(bool active) {
     mic_fallback_active = active;
+    if (!active) mic_wake_hits = 0;
 }
 
 void karaoke_mic_note_spdif_unlocked(void) {
@@ -525,6 +533,7 @@ void karaoke_mic_note_spdif_unlocked(void) {
 
 void karaoke_mic_note_spdif_locked(void) {
     spdif_unlock_armed = false;
+    mic_wake_hits = 0;
 }
 
 void karaoke_mic_mark_standby(void) {
@@ -533,6 +542,7 @@ void karaoke_mic_mark_standby(void) {
                                 ? (now - KARAOKE_FALLBACK_DELAY_US)
                                 : 0ull;
     spdif_unlock_armed = true;
+    mic_wake_hits = 0;
 }
 
 bool karaoke_mic_fallback_delay_elapsed(void) {
@@ -543,25 +553,30 @@ bool karaoke_mic_fallback_delay_elapsed(void) {
 bool karaoke_mic_has_signal(void) {
     if (!mic_hw_running || !es8311_detected) return false;
 
-    // While fallback is active, reuse the pipeline's live Q15 peak meter (> 32 ≈ -60 dBFS).
+    // While fallback is active, reuse the pipeline's live Q15 peak meter (> -54 dBFS).
     if (mic_fallback_active) {
-        return global_status.peaks[KARAOKE_MIC_INPUT_CH] > 32u;
+        return global_status.peaks[KARAOKE_MIC_INPUT_CH] > KARAOKE_MIC_WAKE_PEAK;
     }
 
     // In dark standby (fallback inactive, Optical unlocked), passively drain & scan
-    // fresh DMA words so mic_ring stays fresh and wakes Optical TX immediately on sound.
+    // fresh DMA words so mic_ring stays fresh and wakes Optical TX on real audio.
     bool active = false;
     uint32_t wr = mic_write_word() & ~1u;
     __dmb();
     uint32_t avail_frames = ((wr - mic_rd_word) & (KARAOKE_MIC_RING_WORDS - 1u)) >> 1u;
     uint32_t idx = mic_rd_word;
+    uint8_t hits = mic_wake_hits;
     for (uint32_t i = 0; i < avail_frames; i++) {
         int32_t raw = (int32_t)(mic_ring[idx] & 0xFFFFFF00u);
         idx = (idx + 2u) & (KARAOKE_MIC_RING_WORDS - 1u);
         if (raw > KARAOKE_MIC_WAKE_RAW24 || raw < -KARAOKE_MIC_WAKE_RAW24) {
-            active = true;
+            if (hits < (KARAOKE_MIC_WAKE_HITS * 2u)) hits++;
+            if (hits >= KARAOKE_MIC_WAKE_HITS) active = true;
+        } else if (hits > 0u) {
+            hits--;
         }
     }
+    mic_wake_hits = hits;
     mic_rd_word = idx;
     mic_last_fill = 0;
     return active;

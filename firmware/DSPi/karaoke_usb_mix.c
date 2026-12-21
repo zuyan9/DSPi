@@ -41,17 +41,9 @@
 // 10 ms target ring — guaranteeing click-free fade-out even without alt=0.
 #define USB_IDLE_TIMEOUT_US     3500ull
 
-// SPSC stereo float PCM ring (written by USB handler, read by Core 0 audio path)
+// SPSC stereo float PCM ring + state (in .bss; single struct base keeps hot RAM tight)
 static float usb_pcm_l[USB_PCM_RING_FRAMES];
 static float usb_pcm_r[USB_PCM_RING_FRAMES];
-static volatile uint32_t usb_wr_idx         = 0;
-static volatile uint32_t usb_push_seq       = 0;
-static volatile uint32_t usb_isr_rate_hz    = 48000u;
-static volatile uint32_t usb_stream_gen     = 0;
-static volatile bool     usb_stop_requested = false;
-static volatile float    usb_host_gain_tgt  = 1.0f;
-static uint32_t          usb_sig_scan_idx   = 0;
-static volatile uint32_t usb_mix_overruns   = 0;
 
 // 4 Kaiser-windowed sinc cutoff profiles built in .bss (0 bytes .data / flash):
 //   0: fc=0.94  (Fs_in <= Fs_out: same-rate or upsampling)
@@ -60,27 +52,68 @@ static volatile uint32_t usb_mix_overruns   = 0;
 //   3: fc=0.41  (96 -> 44.1 kHz)
 static float asrc_tbl[ASRC_PROFILES][ASRC_PHASES + 1u][ASRC_TAPS];
 
-// Consumer / ASRC state (Core 0 audio path; volatile where inspected by producer/diag)
-static volatile bool     usb_active         = false;
-static bool              usb_fading_out     = false;
-static float             usb_fade_gain      = 0.0f;
-static float             usb_host_gain_cur  = 1.0f;
-static float             usb_last_out_l     = 0.0f;
-static float             usb_last_out_r     = 0.0f;
-static uint32_t          usb_seen_gen       = 0;
-static uint32_t          usb_seen_seq       = 0;
-static uint64_t          usb_last_act_us    = 0;
-static uint32_t          usb_cur_rate_hz    = 48000u;
-static volatile uint32_t usb_rd_int         = 0;     // integer ring index (mod 2^32)
-static uint32_t          usb_rd_frac        = 0;     // Q0.32 fractional phase
-static float             usb_fill_smooth    = 0.0f;
-static float             usb_fill_int       = 0.0f;
-static uint32_t          usb_cached_in_hz   = 0;
-static uint32_t          usb_cached_out_hz  = 0;
-static uint64_t          usb_cached_step    = 0;
-static volatile uint8_t  usb_cur_profile    = 0;
-static volatile uint16_t usb_last_fill      = 0;
-static volatile uint32_t usb_mix_underruns  = 0;
+static struct {
+    // Producer-written fields (volatile where read across IRQ/consumer)
+    volatile uint32_t wr_idx;
+    volatile uint32_t push_seq;
+    volatile uint32_t isr_rate_hz;
+    volatile uint32_t stream_gen;
+    volatile float    host_gain_tgt;
+    volatile uint32_t mix_overruns;
+    uint32_t          sig_scan_idx;
+    volatile bool     stop_requested;
+
+    // Consumer / ASRC state (Core 0 audio path)
+    volatile bool     active;
+    bool              fading_out;
+    volatile uint8_t  cur_profile;
+    volatile uint16_t last_fill;
+    float             fade_gain;
+    float             host_gain_cur;
+    float             last_out_l;
+    float             last_out_r;
+    uint32_t          seen_gen;
+    uint32_t          seen_seq;
+    uint64_t          last_act_us;
+    uint32_t          cur_rate_hz;
+    volatile uint32_t rd_int;          // integer ring index (mod 2^32)
+    uint32_t          rd_frac;         // Q0.32 fractional phase
+    float             fill_smooth;
+    float             fill_int;
+    uint32_t          cached_in_hz;
+    uint32_t          cached_out_hz;
+    uint64_t          cached_step;
+    volatile uint32_t mix_underruns;
+} um;
+
+#define usb_wr_idx         (um.wr_idx)
+#define usb_push_seq       (um.push_seq)
+#define usb_isr_rate_hz    (um.isr_rate_hz)
+#define usb_stream_gen     (um.stream_gen)
+#define usb_stop_requested (um.stop_requested)
+#define usb_host_gain_tgt  (um.host_gain_tgt)
+#define usb_sig_scan_idx   (um.sig_scan_idx)
+#define usb_mix_overruns   (um.mix_overruns)
+#define usb_active         (um.active)
+#define usb_fading_out     (um.fading_out)
+#define usb_fade_gain      (um.fade_gain)
+#define usb_host_gain_cur  (um.host_gain_cur)
+#define usb_last_out_l     (um.last_out_l)
+#define usb_last_out_r     (um.last_out_r)
+#define usb_seen_gen       (um.seen_gen)
+#define usb_seen_seq       (um.seen_seq)
+#define usb_last_act_us    (um.last_act_us)
+#define usb_cur_rate_hz    (um.cur_rate_hz)
+#define usb_rd_int         (um.rd_int)
+#define usb_rd_frac        (um.rd_frac)
+#define usb_fill_smooth    (um.fill_smooth)
+#define usb_fill_int       (um.fill_int)
+#define usb_cached_in_hz   (um.cached_in_hz)
+#define usb_cached_out_hz  (um.cached_out_hz)
+#define usb_cached_step    (um.cached_step)
+#define usb_cur_profile    (um.cur_profile)
+#define usb_last_fill      (um.last_fill)
+#define usb_mix_underruns  (um.mix_underruns)
 
 // ============================================================================
 // BOOT-TIME TABLE GENERATION (cold path, runs once from flash)
@@ -138,6 +171,10 @@ void karaoke_usb_mix_init(void) {
     }
     memset(usb_pcm_l, 0, sizeof(usb_pcm_l));
     memset(usb_pcm_r, 0, sizeof(usb_pcm_r));
+    usb_isr_rate_hz   = 48000u;
+    usb_cur_rate_hz   = 48000u;
+    usb_host_gain_tgt = 1.0f;
+    usb_host_gain_cur = 1.0f;
     karaoke_usb_mix_reset();
 }
 
@@ -303,26 +340,23 @@ void karaoke_usb_mix_fill_input_bufs(uint32_t frames, uint32_t out_rate_hz) {
     // ---- IDLE FAST PATH: 0% ASRC CPU when USB is not streaming ----
     if (!usb_active) {
         if (!recent || stop_req) {
-            usb_rd_int    = wr;
-            usb_last_fill = 0;
+            usb_rd_int        = wr;
+            usb_last_fill     = 0;
             usb_host_gain_cur = host_tgt;
-            memset(dst_l, 0, frames * sizeof(float));
-            memset(dst_r, 0, frames * sizeof(float));
-            return;
+            goto idle_zero;
         }
 
         uint32_t avail = wr - usb_rd_int;
         if (avail > (USB_PCM_RING_FRAMES - 64u)) {
             usb_rd_int    = wr;
             usb_last_fill = 0;
-            memset(dst_l, 0, frames * sizeof(float));
-            memset(dst_r, 0, frames * sizeof(float));
-            return;
+            goto idle_zero;
         }
 
         uint32_t target = target_fill_for_rate(in_rate);
         if (avail < target) {
             usb_last_fill = (uint16_t)avail;
+idle_zero:
             memset(dst_l, 0, frames * sizeof(float));
             memset(dst_r, 0, frames * sizeof(float));
             return;
@@ -536,7 +570,8 @@ bool karaoke_usb_mix_has_signal(void) {
         uint32_t idx = usb_sig_scan_idx;
         for (uint32_t i = 0; i < avail; i++) {
             uint32_t s = (idx + i) & USB_PCM_RING_MASK;
-            if (fabsf(usb_pcm_l[s]) > 0.001f || fabsf(usb_pcm_r[s]) > 0.001f) {
+            if (fabsf(usb_pcm_l[s]) * hgain > 0.001f ||
+                fabsf(usb_pcm_r[s]) * hgain > 0.001f) {
                 active = true;
                 break;
             }

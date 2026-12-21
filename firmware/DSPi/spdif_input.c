@@ -15,6 +15,7 @@
 #include "audio_pipeline.h"
 #include "karaoke_mic.h"
 #include "karaoke_usb_mix.h"
+#include "lg_sound_sync.h"
 #include "input_capture_arena.h"
 #include "config.h"
 #include "dsp_pipeline.h"
@@ -30,6 +31,7 @@
 #include "pico/audio_i2s_multi.h"
 #include "adat_output.h"
 #include "input_servo.h"
+#include "soft_vcxo.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -75,6 +77,10 @@ static uint8_t spdif_loss_count = 0;
 static uint32_t servo_tick_last_us = 0;
 // Set by spdif_input_suspend(): the VCXO keeps its trim until the next start or stop.
 static bool     spdif_trim_held = false;
+#ifdef DSPI_KARAOKE_3A
+static bool     spdif_resume_keep_trim = false;
+static float    spdif_lg_gain_cur = 0.0f;   // initialized to 1.0f in spdif_input_start()
+#endif
 static uint64_t servo_long_us[2];       // dual-anchor timestamps
 static uint32_t servo_long_blocks[2];   // dual-anchor decoded-block counts
 static bool     servo_long_valid = false;
@@ -247,6 +253,10 @@ void spdif_input_start(void) {
     servo_tick_last_us = time_us_32();
     servo_long_valid = false;  // real re-anchor happens at lock (servo_meas_arm)
     // A resume after spdif_input_suspend() keeps the trim; the lock seed replaces it.
+#ifdef DSPI_KARAOKE_3A
+    spdif_resume_keep_trim = spdif_trim_held;
+    spdif_lg_gain_cur = lg_sound_sync_spdif_gain_target;
+#endif
     if (!spdif_trim_held) input_servo_reset();
     spdif_trim_held = false;
     lock_debounced = false;
@@ -279,6 +289,9 @@ void spdif_input_stop(void) {
     // Also parks a trim an earlier suspend held, so leaving S/PDIF always ends at nominal.
     if (active || spdif_trim_held) input_servo_reset();
     spdif_trim_held = false;
+#ifdef DSPI_KARAOKE_3A
+    spdif_resume_keep_trim = false;
+#endif
 }
 
 void spdif_input_suspend(void) {
@@ -401,6 +414,9 @@ uint32_t spdif_input_poll(void) {
     if (!lock_debounced) {
         if (time_us_32() - lock_time_us < LOCK_DEBOUNCE_US) return 0;
         lock_debounced = true;
+#ifdef DSPI_KARAOKE_3A
+        karaoke_mic_reanchor();
+#endif
     }
 
     // --- Read FIFO and feed pipeline ---
@@ -425,9 +441,13 @@ uint32_t spdif_input_poll(void) {
 
     // Apply preamp and fill buf_l/buf_r
 #if PICO_RP2350
-    float preamp_l = global_preamp_linear[0];
-    float preamp_r = global_preamp_linear[1];
     const float inv_2147483648 = 1.0f / 2147483648.0f;
+    float preamp_l = global_preamp_linear[0] * inv_2147483648;
+    float preamp_r = global_preamp_linear[1] * inv_2147483648;
+#ifdef DSPI_KARAOKE_3A
+    float lg_tgt = lg_sound_sync_spdif_gain_target;
+    float lg_cur = spdif_lg_gain_cur;
+#endif
 #else
     int32_t preamp_l = global_preamp_mul[0];
     int32_t preamp_r = global_preamp_mul[1];
@@ -465,8 +485,14 @@ uint32_t spdif_input_poll(void) {
                 int32_t raw_l = (int32_t)((wl & 0x0FFFFFF0u) << 4);
                 int32_t raw_r = (int32_t)((wr & 0x0FFFFFF0u) << 4);
 #if PICO_RP2350
-                float sl = (float)raw_l * inv_2147483648 * preamp_l;
-                float sr = (float)raw_r * inv_2147483648 * preamp_r;
+#ifdef DSPI_KARAOKE_3A
+                lg_cur += (lg_tgt - lg_cur) * (1.0f / 256.0f);
+                float sl = (float)raw_l * preamp_l * lg_cur;
+                float sr = (float)raw_r * preamp_r * lg_cur;
+#else
+                float sl = (float)raw_l * preamp_l;
+                float sr = (float)raw_r * preamp_r;
+#endif
                 if (spdif_clean_streak < SPDIF_CLEAN_READY_STREAK) {
                     spdif_clean_streak++;
                     if (spdif_clean_streak <= SPDIF_CLEAN_HOLD_FRAMES) {
@@ -528,6 +554,7 @@ uint32_t spdif_input_poll(void) {
 
     if (sample_idx > 0) {
 #ifdef DSPI_KARAOKE_3A
+        spdif_lg_gain_cur = (fabsf(lg_tgt - lg_cur) < 1e-5f) ? lg_tgt : lg_cur;
         karaoke_mic_fill_input_bufs(sample_idx);
         uint32_t eff_rate = (spdif_rx_detected_rate != 0) ? spdif_rx_detected_rate : audio_state.freq;
         karaoke_usb_mix_fill_input_bufs(sample_idx, eff_rate);
@@ -602,12 +629,20 @@ void spdif_input_seed_servo(void) {
     float hz;
     if (!spdif_input_seed_ready()) return;
     if (servo_meas_long(&hz)) {
+#ifdef DSPI_KARAOKE_3A
+        spdif_resume_keep_trim = false;
+#endif
         if (!input_servo_seed(hz, spdif_rx_detected_rate)) return;
         servo_hz_long = hz;
         servo_long_valid = true;
     }
 #ifdef DSPI_KARAOKE_3A
-    else {
+    else if (spdif_resume_keep_trim && soft_vcxo_current_ppm() != 0.0f) {
+        // Post-flash/suspend re-lock: keep the already-converged VCXO trim
+        // rather than resetting an off-nominal source back to 0 ppm.
+        spdif_resume_keep_trim = false;
+    } else {
+        spdif_resume_keep_trim = false;
         // Cancel RP2350 PIO divider rounding immediately; true crystal rate
         // takes over once SERVO_LONG_MIN_US elapses in spdif_input_update_clock_servo().
         (void)input_servo_seed((float)spdif_rx_detected_rate, spdif_rx_detected_rate);

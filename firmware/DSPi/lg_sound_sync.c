@@ -110,6 +110,10 @@ static int16_t  s_last_applied_vol_index = -1;   /* -1 = none yet */
  * when leave_present clears the LG-imposed mute. */
 static bool     s_lg_imposed_mute = false;
 
+#ifdef DSPI_KARAOKE_3A
+volatile float lg_sound_sync_spdif_gain_target = 1.0f;
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Pure helpers                                                        */
 /* ------------------------------------------------------------------ */
@@ -245,12 +249,18 @@ static inline void lg_decode_volume(const uint8_t cs[24], const LgLayout *L,
  * packet ramp — this function just writes the target. */
 static void apply_lg_state(uint8_t lg_vol, bool lg_mute) {
 #ifdef DSPI_KARAOKE_3A
-    uint8_t cache_key = (lg_vol > 100u) ? 100u : lg_vol;
-    if (cache_key != (uint8_t)s_last_applied_vol_index ||
-        s_last_applied_vol_index < 0) {
-        update_user_volume(lg_vol_to_db(cache_key));
-        s_last_applied_vol_index = (int16_t)cache_key;
-    }
+    /* Optical-only scope on Karaoke 3A: scale only Optical S/PDIF In (Inputs 0/1)
+     * via lg_sound_sync_spdif_gain_target so the LG TV remote adjusts TV volume
+     * & mute without attenuating or muting the 3.5mm Mic or USB Mix inputs. */
+    uint8_t v = (lg_vol > 100u) ? 100u : lg_vol;
+    float gain = (lg_mute || v == 0u)
+                     ? 0.0f
+                     : powf(10.0f, lg_vol_to_db(v) * (1.0f / 20.0f));
+    if (gain < 0.0f) gain = 0.0f;
+    if (gain > 1.0f) gain = 1.0f;
+    lg_sound_sync_spdif_gain_target = gain;
+    s_last_applied_vol_index = (int16_t)v;
+    return;
 #else
     uint8_t vol_index = lg_vol_to_vol_index(lg_vol);
 
@@ -269,7 +279,6 @@ static void apply_lg_state(uint8_t lg_vol, bool lg_mute) {
         update_user_volume(db);
         s_last_applied_vol_index = (int16_t)vol_index;
     }
-#endif
 
     /* Mute.  Drives user_mute (the vendor mute, OR'd with audio_state.mute
      * in the audio pipeline).  Tracks `s_lg_imposed_mute` so leave_present
@@ -285,6 +294,7 @@ static void apply_lg_state(uint8_t lg_vol, bool lg_mute) {
         notify_param_write(offsetof(WireBulkParams, user_volume.user_mute),
                            sizeof(uint8_t), &v);
     }
+#endif
 }
 
 /* Push a PARAM_CHANGED notification for any of `volume`, `muted`,
@@ -352,6 +362,9 @@ static void leave_present(bool restore_host_vol) {
     s_present = false;
     s_present_streak = 0;
     s_last_applied_vol_index = -1;
+#ifdef DSPI_KARAOKE_3A
+    lg_sound_sync_spdif_gain_target = 1.0f;
+#endif
 
     if (s_lg_imposed_mute && user_mute) {
         user_mute = false;
@@ -463,6 +476,9 @@ void lg_sound_sync_init(void) {
     s_last_muted     = false;
     s_last_applied_vol_index = -1;
     s_lg_imposed_mute = false;
+#ifdef DSPI_KARAOKE_3A
+    lg_sound_sync_spdif_gain_target = 1.0f;
+#endif
 }
 
 void lg_sound_sync_set_enabled(bool en) {

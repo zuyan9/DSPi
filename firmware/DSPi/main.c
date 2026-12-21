@@ -1165,6 +1165,10 @@ static void prepare_pipeline_reset(uint32_t mute_samples) {
 #ifdef DSPI_KARAOKE_3A
     karaoke_mic_set_fallback_active(false);
     karaoke_mic_note_spdif_locked();
+    // Always clear USB overlay active state whenever the consumer pauses/resets
+    // (Optical unlock, standby, preset load, flash op, rate change) so incoming
+    // USB packets never hit the active-ring overrun drop wall and deadlock wake.
+    karaoke_usb_mix_reset();
 #endif
     __dmb();
 
@@ -2059,6 +2063,8 @@ static void input_service_handshakes(void) {
                     karaoke_mic_mark_standby();
                     spdif_prefilling = false;
                     pipeline_reset_cpu_metering();
+                    memset((void *)global_status.peaks, 0, sizeof(global_status.peaks));
+                    global_status.cpu0_load = 0;
                 }
             } else if (preset_loading && !spdif_prefilling &&
                        dac_hw_mute_hold_elapsed() && !rate_change_pending &&
@@ -2076,6 +2082,9 @@ static void input_service_handshakes(void) {
                     extern audio_spdif_instance_t *spdif_instance_ptrs[];
                     if (spdif_instance_ptrs[0] && spdif_instance_ptrs[0]->enabled) {
                         drain_and_disable_outputs();
+                        pipeline_reset_cpu_metering();
+                        memset((void *)global_status.peaks, 0, sizeof(global_status.peaks));
+                        global_status.cpu0_load = 0;
                     }
                 }
             }
@@ -3255,7 +3264,15 @@ int main(void) {
                 }
 
                 if (!apply_restored_outputs(old_types)) {
+#ifdef DSPI_KARAOKE_3A
+                    if (input_source_is_spdif(active_input_source)) {
+                        reset_usb_feedback_loop();
+                    } else {
+                        complete_pipeline_reset();
+                    }
+#else
                     complete_pipeline_reset();
+#endif
                 }
 
                 // Restart SPDIF RX if we suspended it above (skip if an input-
@@ -3722,12 +3739,12 @@ int main(void) {
                 if (input_source_is_spdif(old_source) || input_source_is_spdif(new_source)) {
                     karaoke_usb_mix_reset();
                 }
-                // Returning from USB mode to SPDIF: clear any USB-mode host
-                // attenuation left on audio_state.vol_mul so Optical/3.5mm stay
-                // at 0 dB and USB Mix is not double-attenuated.
-                if (old_source == INPUT_SOURCE_USB && input_source_is_spdif(new_source) &&
-                    audio_state.volume != 0) {
-                    update_user_volume(0.0f);
+                // Returning from USB mode to SPDIF: park the USB-mode host
+                // volume for GET_CUR / next SPDIF->USB thaw and restore unity
+                // on audio_state.vol_mul so Optical/3.5mm stay at 0 dB and USB
+                // Mix is not double-attenuated.
+                if (old_source == INPUT_SOURCE_USB && input_source_is_spdif(new_source)) {
+                    audio_park_host_volume_for_spdif();
                 }
 #endif
                 rta_restart();
@@ -3774,6 +3791,13 @@ int main(void) {
 
                 // Start new source hardware
                 if (input_source_is_spdif(new_source)) {
+#ifdef DSPI_KARAOKE_3A
+                    // Go cleanly dark until Optical In locks or 3.5mm/USB wakes fallback.
+                    drain_and_disable_outputs();
+                    pipeline_reset_cpu_metering();
+                    memset((void *)global_status.peaks, 0, sizeof(global_status.peaks));
+                    global_status.cpu0_load = 0;
+#endif
                     spdif_input_start();
                     // Don't complete_pipeline_reset yet — output stays muted
                     // until SPDIF lock is acquired (input_service_handshakes)

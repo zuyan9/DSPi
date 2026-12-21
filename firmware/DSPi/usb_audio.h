@@ -260,6 +260,9 @@ bool audio_set_volume(int16_t volume);
 // On a switch to USB, apply a host volume parked while another input was live.
 // No-op if a vendor, control-surface or preset write has superseded it.
 void audio_thaw_host_volume(void);
+#ifdef DSPI_KARAOKE_3A
+void audio_park_host_volume_for_spdif(void);
+#endif
 
 // Push a master-volume change to the host over the interrupt IN endpoint.
 // Called internally from update_master_volume(); vendor_commands.c brackets

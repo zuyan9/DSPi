@@ -622,6 +622,17 @@ void audio_thaw_host_volume(void) {
     update_user_volume((float)uac1_host_volume / 256.0f);
 }
 
+#ifdef DSPI_KARAOKE_3A
+void audio_park_host_volume_for_spdif(void) {
+    int16_t prev = audio_state.volume;
+    if (prev != 0) {
+        update_user_volume(0.0f);
+        uac1_host_volume = prev;
+        uac1_host_volume_pending = true;
+    }
+}
+#endif
+
 #if PICO_RP2350
 // Alias-safe 32-bit view of the byte-backed USB ring slots.
 typedef uint32_t usb_s24_word_t __attribute__((may_alias));
@@ -718,14 +729,14 @@ static void __not_in_flash_func(process_audio_packet)(const uint8_t *data, uint1
         sync_started = false;
         total_samples_produced = 0;
         pipeline_reset_cpu_metering();
-#ifdef DSPI_KARAOKE_3A
-        karaoke_mic_reanchor();
-#endif
     }
     last_packet_time_us = now_us;
     if (!sync_started) {
         start_time_us = now_us;
         sync_started = true;
+#ifdef DSPI_KARAOKE_3A
+        karaoke_mic_reanchor();
+#endif
     }
     total_samples_produced += sample_count;
 
@@ -1928,6 +1939,7 @@ void usb_sound_card_init(void) {
     // block is configured on the first audio_i2s_mck_set_enabled(true) call.
     audio_i2s_mck_setup(i2s_mck_pin);
 
+#ifndef DSPI_KARAOKE_3A
     // Start all outputs synchronized
 #if PICO_RP2350
     audio_spdif_instance_t *spdif_all[] = {
@@ -1939,6 +1951,7 @@ void usb_sound_card_init(void) {
         &spdif_instance_1, &spdif_instance_2
     };
     audio_spdif_enable_sync(spdif_all, 2);
+#endif
 #endif
 
     // Initialize TinyUSB device stack.  The UAC1 class driver registered via

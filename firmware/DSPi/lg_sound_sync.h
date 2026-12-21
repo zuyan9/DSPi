@@ -124,4 +124,11 @@ void lg_sound_sync_on_preset_loaded(void);
  * safe to call from any main-thread context. */
 void lg_sound_sync_invalidate_apply_cache(void);
 
+#ifdef DSPI_KARAOKE_3A
+/* Live linear gain target [0.0f .. 1.0f] applied exclusively to Optical S/PDIF
+ * In (Inputs 0/1) on Karaoke 3A builds.  1.0f when disabled or absent; tracks
+ * LG TV volume & mute when PRESENT while leaving 3.5mm Mic and USB Mix untouched. */
+extern volatile float lg_sound_sync_spdif_gain_target;
+#endif
+
 #endif /* LG_SOUND_SYNC_H */
