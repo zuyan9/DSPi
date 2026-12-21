@@ -584,17 +584,35 @@ void spdif_input_update_clock_servo(void) {
 }
 
 bool spdif_input_seed_ready(void) {
+#ifdef DSPI_KARAOKE_3A
+    // Instant turn-on: seed divider-compensated nominal rate immediately upon
+    // lock (~115 ms Optical In -> Optical Out) so downstream WiiM / speakers
+    // lock ~500 ms sooner; Loop A/B still measures over SERVO_LONG_MIN_US
+    // (500 ms) and pulls in the crystal residual smoothly at 6.7 ppm/s.
+    return spdif_state == SPDIF_INPUT_LOCKED && !spdif_rx_lost_flag &&
+           spdif_rx_detected_rate != 0;
+#else
     float hz;
     return spdif_state == SPDIF_INPUT_LOCKED && !spdif_rx_lost_flag &&
            spdif_rx_detected_rate != 0 && servo_meas_long(&hz);
+#endif
 }
 
 void spdif_input_seed_servo(void) {
     float hz;
-    if (!spdif_input_seed_ready() || !servo_meas_long(&hz)) return;
-    if (!input_servo_seed(hz, spdif_rx_detected_rate)) return;
-    servo_hz_long = hz;
-    servo_long_valid = true;
+    if (!spdif_input_seed_ready()) return;
+    if (servo_meas_long(&hz)) {
+        if (!input_servo_seed(hz, spdif_rx_detected_rate)) return;
+        servo_hz_long = hz;
+        servo_long_valid = true;
+    }
+#ifdef DSPI_KARAOKE_3A
+    else {
+        // Cancel RP2350 PIO divider rounding immediately; true crystal rate
+        // takes over once SERVO_LONG_MIN_US elapses in spdif_input_update_clock_servo().
+        (void)input_servo_seed((float)spdif_rx_detected_rate, spdif_rx_detected_rate);
+    }
+#endif
 }
 
 uint32_t spdif_input_measured_rate_mhz(void) {
