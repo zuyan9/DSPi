@@ -113,11 +113,15 @@ static struct {
     bool              hw_running;
     volatile bool     detected;
     volatile bool     fallback_active;
+    volatile bool     gate_enabled;
     uint8_t           wake_hits;
+    uint8_t           gate_hits;
     volatile uint16_t chip_id;
     volatile uint16_t last_fill;
     uint32_t          cur_rate_hz;
     uint32_t          rd_word;
+    uint32_t          gate_hold_rem;
+    float             gate_gain;
     float             last_sample;
     volatile uint32_t underruns;
     volatile uint32_t overruns;
@@ -140,13 +144,17 @@ static volatile uint8_t es8311_pga_reg      = 0x16u;  // MIC1P-MIC1N, +18 dB ana
 static volatile uint8_t es8311_scale_reg    = 0x24u;  // ADC_SYNC=1 + 24 dB digital scale (ES8311 OSR=16 unity reference; +18 dB net gain)
 static volatile uint8_t es8311_adc_vol_reg  = 0xBFu;  // 0.0 dB ADC digital volume
 
-// Standalone fallback tracking (Optical RX absent/unlocked -> smart wake/standby)
-// -54 dBFS wake threshold + 8-sample streak sits >13 dB above the -74 dBFS avg
-// (-67 dBFS peak) un-gated idle floor at +18 dB net gain and rejects single-sample
-// EMI pops while waking Optical Out in < 1 ms on soft speech.
-#define KARAOKE_MIC_WAKE_RAW24      (16777 << 8)  // -54 dBFS in left-aligned 24-bit int32
-#define KARAOKE_MIC_WAKE_PEAK       65u           // -54 dBFS in Q15 peak meter
+// Software mic noise gate + standalone wake thresholds:
+//   - Threshold: -47 dBFS (37749 << 8 raw24 / 147 Q15) with 8-sample streak (~0.17 ms)
+//     sits >4 dB above worst-case unplugged open-jack EMI (-51.2 dBFS) and >20 dB
+//     above plugged-in idle (-67.4 dBFS), while opening instantly on soft speech.
+//   - Attack:  ~1 ms (0.021/sample @ 48 kHz) click-free fade-in (never clips consonants)
+//   - Hold:    30 s continuous hold so pauses mid-sentence / between songs stay open
+//   - Release: ~150 ms smooth fade to true 0.0f (-inf dB) after 30 s of silence
+#define KARAOKE_MIC_WAKE_RAW24      (37749 << 8)  // -47.0 dBFS in left-aligned 24-bit int32
+#define KARAOKE_MIC_WAKE_PEAK       147u          // -47.0 dBFS in Q15 peak meter
 #define KARAOKE_MIC_WAKE_HITS       8u
+#define KARAOKE_MIC_GATE_HOLD_SEC   30u
 static uint64_t          spdif_unlock_since_us = 0;
 static bool              spdif_unlock_armed    = false;
 
@@ -250,22 +258,20 @@ static bool es8311_probe_and_init(void) {
 
     // Analog input & ADC digital path:
     //   REG 0x14 = 0x16: MIC1P-MIC1N differential, PGA = +18 dB
-    //   REG 0x15 = 0x10: ADC soft ramp = 0.25 dB / 4 LRCK (~9 ms smooth fade on automute open/close)
+    //   REG 0x15 = 0x00: ADC soft ramp off (software gate provides 1 ms attack / 30 s hold / 150 ms release)
     //   REG 0x16 = 0x24: ADC_SYNC=1 (standard audio clock) + 24 dB digital scale (OSR=16 unity -> +18 dB net)
     //   REG 0x17 = 0xBF: ADC digital volume = 0.0 dB (override reset default -95.5 dB!)
-    //   REG 0x18 = 0x40: ALC off, hardware idle noise gate (ADC_AUTOMUTE) enabled
-    //   REG 0x1A = 0x76: Automute hold = 341 ms @ 48 kHz (WS=7), gate threshold = -60 dB (NG=6)
-    //                    (clears the -74 dBFS idle floor across 44.1/48/96 kHz without chopping soft vocals)
-    //   REG 0x1B = 0xEA: Automute idle attenuation = -28 dB (pushes floor < -100 dBFS) + HPFS1=0x0A
+    //   REG 0x18 = 0x00: ALC off, ES8311 HW automute off (replaced by 30 s hold SW gate to true 0.0f)
+    //   REG 0x1B = 0x0A: HPFS1=0x0A (no HW automute attenuation)
     //   REG 0x1C = 0x6A: ADC EQ bypass + digital DC-offset cancellation HPF enabled
     ok &= es8311_write_reg(ES8311_REG14_SYS10,   es8311_pga_reg);
-    ok &= es8311_write_reg(ES8311_REG15_ADC1,    0x10u);
+    ok &= es8311_write_reg(ES8311_REG15_ADC1,    0x00u);
     ok &= es8311_write_reg(ES8311_REG16_ADC2,    es8311_scale_reg);
     ok &= es8311_write_reg(ES8311_REG17_ADC3,    es8311_adc_vol_reg);
-    ok &= es8311_write_reg(ES8311_REG18_ADC4,    0x40u);
+    ok &= es8311_write_reg(ES8311_REG18_ADC4,    0x00u);
     ok &= es8311_write_reg(ES8311_REG19_ADC5,    0x00u);
-    ok &= es8311_write_reg(ES8311_REG1A_ADC6,    0x76u);
-    ok &= es8311_write_reg(ES8311_REG1B_ADC7,    0xEAu);
+    ok &= es8311_write_reg(ES8311_REG1A_ADC6,    0x00u);
+    ok &= es8311_write_reg(ES8311_REG1B_ADC7,    0x0Au);
     ok &= es8311_write_reg(ES8311_REG1C_ADC8,    0x6Au);  // EQ bypass + DC HPF on
 
     // Let VMID/ADCVREF (1uF caps) and AC coupling caps settle, then switch to
@@ -351,6 +357,11 @@ static void mic_start_pio_dma(uint32_t sample_rate) {
 void karaoke_mic_init(uint32_t sample_rate) {
     if (mic_hw_running) return;
     if (sample_rate == 0) sample_rate = 48000u;
+
+    km.gate_enabled  = true;
+    km.gate_hold_rem = 0;
+    km.gate_gain     = 0.0f;
+    km.gate_hits     = 0;
 
     // Start I2S BCK/LRCK clocks BEFORE powering up ES8311 CSM so SCLK (used as
     // internal MCLK via Reg 0x01[7]=1) is already stable when ES8311 wakes up.
@@ -460,16 +471,45 @@ void karaoke_mic_fill_input_bufs(uint32_t frames) {
     }
 
     const float scale = (1.0f / 2147483648.0f) * global_preamp_linear[KARAOKE_MIC_INPUT_CH];
-    uint32_t idx = mic_rd_word;
-    float last = mic_last_sample;
+    const uint32_t hold_reset = (mic_cur_rate_hz ? mic_cur_rate_hz : 48000u) * KARAOKE_MIC_GATE_HOLD_SEC;
+    uint32_t idx   = mic_rd_word;
+    uint32_t ghold = km.gate_hold_rem;
+    uint8_t  ghits = km.gate_hits;
+    float    ggain = km.gate_gain;
+    bool     gen   = km.gate_enabled;
+    float    last  = mic_last_sample;
 
     for (uint32_t i = 0; i < take; i++) {
         // ES8311 outputs mono ADC on both L & R; bit[31:8] = 24-bit signed audio
         int32_t raw = (int32_t)(mic_ring[idx] & 0xFFFFFF00u);
         idx = (idx + 2u) & (KARAOKE_MIC_RING_WORDS - 1u);
-        last = (float)raw * scale;
+        uint32_t araw = (raw < 0) ? (uint32_t)(-raw) : (uint32_t)raw;
+        if (araw > (uint32_t)KARAOKE_MIC_WAKE_RAW24) {
+            if (++ghits >= KARAOKE_MIC_WAKE_HITS) {
+                ghits = KARAOKE_MIC_WAKE_HITS;
+                ghold = hold_reset;
+            }
+        } else if (ghits > 0u) {
+            ghits--;
+        }
+        if (gen) {
+            if (ghold > 0u) {
+                ghold--;
+                ggain += 0.021f;           // ~1 ms ultra-fast click-free attack
+                if (ggain > 1.0f) ggain = 1.0f;
+            } else if (ggain > 0.0f) {
+                ggain -= 0.00014f;         // ~150 ms smooth fade to true 0.0f
+                if (ggain < 0.0f) ggain = 0.0f;
+            }
+        } else {
+            ggain = 1.0f;
+        }
+        last = (float)raw * scale * ggain;
         dst_mic[i] = last;
     }
+    km.gate_hold_rem = ghold;
+    km.gate_hits     = ghits;
+    km.gate_gain     = ggain;
 
     // Smoothly decay tail on any rare transient underrun and re-anchor back to
     // target cushion (since ES8311 runs at 0 ppm drift, leaving fill at 0 would
@@ -569,9 +609,12 @@ bool karaoke_mic_fallback_delay_elapsed(void) {
 bool karaoke_mic_has_signal(void) {
     if (!mic_hw_running || !mic_es_detected) return false;
 
-    // While fallback is active, reuse the pipeline's live Q15 peak meter (> -54 dBFS).
+    // While fallback is active, keep Optical Out alive for the full 30 s mic gate hold
+    // (or above wake threshold when software gate is manually disabled).
     if (mic_fallback_active) {
-        return global_status.peaks[KARAOKE_MIC_INPUT_CH] > KARAOKE_MIC_WAKE_PEAK;
+        return km.gate_enabled
+                   ? (km.gate_hold_rem > 0u)
+                   : (global_status.peaks[KARAOKE_MIC_INPUT_CH] > KARAOKE_MIC_WAKE_PEAK);
     }
 
     // In dark standby (fallback inactive, Optical unlocked), passively drain & scan
@@ -595,6 +638,9 @@ bool karaoke_mic_has_signal(void) {
     mic_wake_hits = hits;
     mic_rd_word = idx;
     mic_last_fill = 0;
+    if (active) {
+        km.gate_hold_rem = (mic_cur_rate_hz ? mic_cur_rate_hz : 48000u) * KARAOKE_MIC_GATE_HOLD_SEC;
+    }
     return active;
 }
 
@@ -636,13 +682,15 @@ bool karaoke_mic_queue_es8311_cmd(uint8_t subcmd, uint8_t arg0, uint8_t arg1) {
             ok = es_cmd_push_locked(arg0, arg1);
             break;
         case 4: {
-            uint8_t need = (arg1 != 0u) ? 3u : 2u;
-            if (free_slots >= need) {
-                ok = true;
-                if (arg1 != 0u) ok &= es_cmd_push_locked(ES8311_REG1A_ADC6, arg1);
-                ok &= es_cmd_push_locked(ES8311_REG1B_ADC7, arg0 ? 0xEAu : 0x0Au);
-                ok &= es_cmd_push_locked(ES8311_REG18_ADC4, arg0 ? 0x40u : 0x00u);
+            km.gate_enabled = (arg0 != 0u);
+            if (!km.gate_enabled) {
+                km.gate_gain = 1.0f;
+            } else if (km.gate_hold_rem == 0u) {
+                km.gate_gain = 0.0f;
             }
+            (void)arg1;
+            (void)free_slots;
+            ok = true;
             break;
         }
         default:

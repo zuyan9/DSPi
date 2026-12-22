@@ -41,9 +41,8 @@
 // 10 ms target ring — guaranteeing click-free fade-out even without alt=0.
 #define USB_IDLE_TIMEOUT_US     3500ull
 
-// SPSC stereo float PCM ring + state (in .bss; single struct base keeps hot RAM tight)
-static float usb_pcm_l[USB_PCM_RING_FRAMES];
-static float usb_pcm_r[USB_PCM_RING_FRAMES];
+// SPSC interleaved stereo float PCM ring + state (in .bss; single base keeps hot RAM tight)
+static float usb_pcm[USB_PCM_RING_FRAMES * 2u];
 
 // 4 Kaiser-windowed sinc cutoff profiles built in .bss (0 bytes .data / flash):
 //   0: fc=0.94  (Fs_in <= Fs_out: same-rate or upsampling)
@@ -169,8 +168,7 @@ void karaoke_usb_mix_init(void) {
     for (uint8_t p = 0; p < ASRC_PROFILES; p++) {
         build_sinc_profile(p, cutoffs[p]);
     }
-    memset(usb_pcm_l, 0, sizeof(usb_pcm_l));
-    memset(usb_pcm_r, 0, sizeof(usb_pcm_r));
+    memset(usb_pcm, 0, sizeof(usb_pcm));
     usb_isr_rate_hz   = 48000u;
     usb_cur_rate_hz   = 48000u;
     usb_host_gain_tgt = 1.0f;
@@ -230,32 +228,25 @@ void karaoke_usb_mix_push_packet(const uint8_t *data, uint16_t data_len,
         return;
     }
 
-    if (bit_depth == 24u) {
-        const float scale = 1.0f / 8388608.0f;
-        const uint8_t *p = data;
-        for (uint32_t i = 0; i < count; i++) {
+    const uint8_t *p = data;
+    const bool is24 = (bit_depth == 24u);
+    const float scale = is24 ? (1.0f / 8388608.0f) : (1.0f / 32768.0f);
+    for (uint32_t i = 0; i < count; i++) {
+        int32_t sl, sr;
+        if (is24) {
             uint32_t rl = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
             uint32_t rr = (uint32_t)p[3] | ((uint32_t)p[4] << 8) | ((uint32_t)p[5] << 16);
-            int32_t sl = (int32_t)(rl ^ 0x800000u) - 0x800000;
-            int32_t sr = (int32_t)(rr ^ 0x800000u) - 0x800000;
-            uint32_t slot = wr & USB_PCM_RING_MASK;
-            usb_pcm_l[slot] = (float)sl * scale;
-            usb_pcm_r[slot] = (float)sr * scale;
-            wr++;
+            sl = (int32_t)(rl ^ 0x800000u) - 0x800000;
+            sr = (int32_t)(rr ^ 0x800000u) - 0x800000;
             p += 6;
-        }
-    } else {
-        const float scale = 1.0f / 32768.0f;
-        const uint8_t *p = data;
-        for (uint32_t i = 0; i < count; i++) {
-            int16_t sl = (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-            int16_t sr = (int16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
-            uint32_t slot = wr & USB_PCM_RING_MASK;
-            usb_pcm_l[slot] = (float)sl * scale;
-            usb_pcm_r[slot] = (float)sr * scale;
-            wr++;
+        } else {
+            sl = (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+            sr = (int16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
             p += 4;
         }
+        uint32_t slot = (wr++ & USB_PCM_RING_MASK) * 2u;
+        usb_pcm[slot]      = (float)sl * scale;
+        usb_pcm[slot + 1u] = (float)sr * scale;
     }
 
     __dmb();
@@ -290,9 +281,9 @@ static inline uint8_t select_asrc_profile(uint32_t in_rate, uint32_t out_rate) {
 static void __attribute__((noinline, optimize("Os"))) DSP_TIME_CRITICAL
 usb_mix_zero_history(uint32_t rd) {
     for (uint32_t h = 1; h <= ASRC_HALF; h++) {
-        uint32_t s = (rd - h) & USB_PCM_RING_MASK;
-        usb_pcm_l[s] = 0.0f;
-        usb_pcm_r[s] = 0.0f;
+        uint32_t s = ((rd - h) & USB_PCM_RING_MASK) * 2u;
+        usb_pcm[s]      = 0.0f;
+        usb_pcm[s + 1u] = 0.0f;
     }
 }
 
@@ -476,9 +467,9 @@ idle_zero:
         float acc_r = 0.0f;
         for (uint32_t k = 0; k < ASRC_TAPS; k++) {
             float h = c0[k] + sub_a * (c1[k] - c0[k]);
-            uint32_t s = (base + k) & USB_PCM_RING_MASK;
-            acc_l += h * usb_pcm_l[s];
-            acc_r += h * usb_pcm_r[s];
+            uint32_t s = ((base + k) & USB_PCM_RING_MASK) * 2u;
+            acc_l += h * usb_pcm[s];
+            acc_r += h * usb_pcm[s + 1u];
         }
 
         // Smooth start/stop fade envelope + per-sample host volume/mute ramp
@@ -566,9 +557,9 @@ bool karaoke_usb_mix_has_signal(void) {
     if (hgain > 0.0f) {
         uint32_t idx = usb_sig_scan_idx;
         for (uint32_t i = 0; i < avail; i++) {
-            uint32_t s = (idx + i) & USB_PCM_RING_MASK;
-            if (fabsf(usb_pcm_l[s]) * hgain > 0.001f ||
-                fabsf(usb_pcm_r[s]) * hgain > 0.001f) {
+            uint32_t s = ((idx + i) & USB_PCM_RING_MASK) * 2u;
+            if (fabsf(usb_pcm[s]) * hgain > 0.001f ||
+                fabsf(usb_pcm[s + 1u]) * hgain > 0.001f) {
                 active = true;
                 break;
             }

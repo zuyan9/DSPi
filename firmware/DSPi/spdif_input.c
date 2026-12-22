@@ -65,6 +65,9 @@ static struct {
     uint8_t           loss_count;
     bool              lock_debounced;
     uint8_t           clean_streak;
+#ifdef DSPI_KARAOKE_3A
+    bool              asrc_active;
+#endif
     volatile uint32_t rx_detected_rate;
     uint32_t          lock_time_us;
 #if PICO_RP2350
@@ -73,6 +76,17 @@ static struct {
 #else
     int32_t           last_l;
     int32_t           last_r;
+#endif
+#ifdef DSPI_KARAOKE_3A
+    uint32_t          wr_idx;
+    uint32_t          rd_int;
+    uint32_t          rd_frac;
+    float             fill_smooth;
+    float             fill_int;
+    float             fade_gain;
+    float             last_out_l;
+    float             last_out_r;
+    float             lg_gain_cur;
 #endif
 } spdif_rt;
 
@@ -87,6 +101,9 @@ static struct {
 #define lock_time_us           (spdif_rt.lock_time_us)
 #define spdif_last_l           (spdif_rt.last_l)
 #define spdif_last_r           (spdif_rt.last_r)
+#ifdef DSPI_KARAOKE_3A
+#define sa                     (spdif_rt)
+#endif
 
 // GPIO the RX library was started on.  Recorded at start so stop() releases
 // the right pad even if the live pin config changed while running (the RX
@@ -116,18 +133,7 @@ static bool     spdif_trim_held = false;
 static float spdif_pcm[SPDIF_ASRC_RING_FRAMES * 2u];  // interleaved L, R
 static float spdif_asrc_tbl[SPDIF_ASRC_PHASES + 1u][SPDIF_ASRC_TAPS];
 
-static struct {
-    uint32_t wr_idx;
-    uint32_t rd_int;
-    uint32_t rd_frac;
-    float    fill_smooth;
-    float    fill_int;
-    float    fade_gain;
-    float    last_out_l;
-    float    last_out_r;
-    float    lg_gain_cur;
-    bool     active;
-} sa;
+static void spdif_asrc_reset(void);
 
 static float spdif_asrc_bessel_i0(float x) {
     float sum = 1.0f;
@@ -173,7 +179,7 @@ static void spdif_asrc_init(void) {
         }
     }
     memset(spdif_pcm, 0, sizeof(spdif_pcm));
-    memset(&sa, 0, sizeof(sa));
+    spdif_asrc_reset();
     sa.lg_gain_cur = 1.0f;
 }
 
@@ -187,7 +193,7 @@ spdif_asrc_reset(void) {
     sa.fade_gain   = 0.0f;
     sa.last_out_l  = 0.0f;
     sa.last_out_r  = 0.0f;
-    sa.active      = false;
+    sa.asrc_active = false;
 }
 
 static void __attribute__((noinline, optimize("Os"))) DSP_TIME_CRITICAL
@@ -206,7 +212,7 @@ spdif_asrc_fill_bufs(uint32_t frames, uint32_t fs) {
     uint32_t wr = sa.wr_idx;
     uint32_t avail = wr - sa.rd_int;
 
-    if (!sa.active) {
+    if (!sa.asrc_active) {
         if (avail < target) {
             memset(buf_l, 0, frames * sizeof(float));
             memset(buf_r, 0, frames * sizeof(float));
@@ -225,7 +231,7 @@ start_here:
         sa.fill_smooth = (float)avail;
         sa.fill_int    = 0.0f;
         sa.fade_gain   = 0.0f;
-        sa.active      = true;
+        sa.asrc_active      = true;
     }
 
     // Critically-damped PI fill tracker (wn=2 rad/s, zeta=1.0, +-2000 ppm cap)
@@ -262,7 +268,7 @@ start_here:
                 buf_l[j] = last_l;
                 buf_r[j] = last_r;
             }
-            sa.active  = false;
+            sa.asrc_active  = false;
             rd_i       = wr;
             rd_f       = 0;
             fade       = 0.0f;
@@ -345,16 +351,9 @@ static inline bool spdif_pair_valid(uint32_t wl, uint32_t wr) {
 // RATE MAPPING
 // ============================================================================
 
-static uint32_t spdif_freq_to_hz(spdif_rx_samp_freq_t freq) {
-    switch (freq) {
-        case SAMP_FREQ_44100:  return 44100;
-        case SAMP_FREQ_48000:  return 48000;
-        case SAMP_FREQ_88200:  return 88200;
-        case SAMP_FREQ_96000:  return 96000;
-        case SAMP_FREQ_176400: return 176400;
-        case SAMP_FREQ_192000: return 192000;
-        default:               return 0;
-    }
+static inline uint32_t spdif_freq_to_hz(spdif_rx_samp_freq_t freq) {
+    // spdif_rx_samp_freq_t enum values are the exact Hz values (0, 44100..192000).
+    return (uint32_t)freq;
 }
 
 // Check if a detected rate is supported by DSPi
@@ -733,7 +732,7 @@ uint32_t spdif_input_poll(void) {
 
     // Hold off pipeline delivery while a deferred rate switch is pending.
     if (spdif_rx_detected_rate == 0 || spdif_rx_detected_rate != audio_state.freq) {
-        sa.active = false;
+        sa.asrc_active = false;
         sa.rd_int = sa.wr_idx;
         return 0;
     }
