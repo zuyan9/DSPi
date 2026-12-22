@@ -2103,7 +2103,7 @@ static void input_service_handshakes(void) {
                 spdif_prefilling = true;
                 spdif_input_discard_queued();   // prefill starts from live input
 #ifdef DSPI_KARAOKE_3A
-                karaoke_mic_reanchor();
+                karaoke_mic_discard_queued();
                 karaoke_usb_mix_reset();
 #endif
             } else {

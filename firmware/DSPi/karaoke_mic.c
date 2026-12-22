@@ -106,24 +106,39 @@ static uint32_t __attribute__((aligned(KARAOKE_MIC_RING_BYTES)))
 #define ES8311_REGFE_CHIPID2        0xFEu
 
 // ============================================================================
-// MODULE STATE
+// MODULE STATE (grouped in .bss to keep hot .data literal pools minimal)
 // ============================================================================
 
-static bool     mic_hw_running      = false;
-static uint32_t mic_cur_rate_hz     = 0;
-static int      mic_pio_offset      = -1;
-static uint32_t mic_rd_word         = 0;
-static float    mic_last_sample     = 0.0f;
+static struct {
+    bool              hw_running;
+    volatile bool     detected;
+    volatile bool     fallback_active;
+    uint8_t           wake_hits;
+    volatile uint16_t chip_id;
+    volatile uint16_t last_fill;
+    uint32_t          cur_rate_hz;
+    uint32_t          rd_word;
+    float             last_sample;
+    volatile uint32_t underruns;
+    volatile uint32_t overruns;
+} km;
 
-static volatile bool     es8311_detected    = false;
-static volatile uint16_t es8311_chip_id     = 0;
-static volatile uint8_t  es8311_pga_reg     = 0x16u;  // MIC1P-MIC1N, +18 dB analog PGA (calibrated for mic/aux receivers like Bietrun WXM08)
-static volatile uint8_t  es8311_scale_reg   = 0x24u;  // ADC_SYNC=1 + 24 dB digital scale (ES8311 OSR=16 unity reference; +18 dB net gain)
-static volatile uint8_t  es8311_adc_vol_reg = 0xBFu;  // 0.0 dB ADC digital volume
+#define mic_hw_running      (km.hw_running)
+#define mic_es_detected     (km.detected)
+#define mic_fallback_active (km.fallback_active)
+#define mic_wake_hits       (km.wake_hits)
+#define mic_es_chip_id      (km.chip_id)
+#define mic_last_fill       (km.last_fill)
+#define mic_cur_rate_hz     (km.cur_rate_hz)
+#define mic_rd_word         (km.rd_word)
+#define mic_last_sample     (km.last_sample)
+#define mic_underruns       (km.underruns)
+#define mic_overruns        (km.overruns)
 
-static volatile uint32_t mic_underruns      = 0;
-static volatile uint32_t mic_overruns       = 0;
-static volatile uint16_t mic_last_fill      = 0;
+static int              mic_pio_offset      = -1;
+static volatile uint8_t es8311_pga_reg      = 0x16u;  // MIC1P-MIC1N, +18 dB analog PGA (calibrated for mic/aux receivers like Bietrun WXM08)
+static volatile uint8_t es8311_scale_reg    = 0x24u;  // ADC_SYNC=1 + 24 dB digital scale (ES8311 OSR=16 unity reference; +18 dB net gain)
+static volatile uint8_t es8311_adc_vol_reg  = 0xBFu;  // 0.0 dB ADC digital volume
 
 // Standalone fallback tracking (Optical RX absent/unlocked -> smart wake/standby)
 // -54 dBFS wake threshold + 8-sample streak sits >13 dB above the -74 dBFS avg
@@ -132,8 +147,6 @@ static volatile uint16_t mic_last_fill      = 0;
 #define KARAOKE_MIC_WAKE_RAW24      (16777 << 8)  // -54 dBFS in left-aligned 24-bit int32
 #define KARAOKE_MIC_WAKE_PEAK       65u           // -54 dBFS in Q15 peak meter
 #define KARAOKE_MIC_WAKE_HITS       8u
-static volatile bool     mic_fallback_active = false;
-static uint8_t           mic_wake_hits       = 0;
 static uint64_t          spdif_unlock_since_us = 0;
 static bool              spdif_unlock_armed    = false;
 
@@ -193,10 +206,10 @@ static bool es8311_probe_and_init(void) {
         busy_wait_ms(5);
     }
 
-    es8311_chip_id = ((uint16_t)id1 << 8) | id2;
+    mic_es_chip_id = ((uint16_t)id1 << 8) | id2;
     if (!ok) {
-        printf("Karaoke ES8311: probe failed (id=0x%04X)\n", es8311_chip_id);
-        es8311_detected = false;
+        printf("Karaoke ES8311: probe failed (id=0x%04X)\n", mic_es_chip_id);
+        mic_es_detected = false;
         return false;
     }
 
@@ -260,9 +273,9 @@ static bool es8311_probe_and_init(void) {
     busy_wait_ms(30);
     ok &= es8311_write_reg(ES8311_REG0D_SYS3,    0x0Au);
 
-    es8311_detected = ok;
+    mic_es_detected = ok;
     printf("Karaoke ES8311: %s (id=0x%04X, PGA=0x%02X, SCALE=0x%02X, VOL=0x%02X)\n",
-           ok ? "ready" : "init error", es8311_chip_id,
+           ok ? "ready" : "init error", mic_es_chip_id,
            es8311_pga_reg, es8311_scale_reg, es8311_adc_vol_reg);
     return ok;
 }
@@ -271,7 +284,7 @@ static bool es8311_probe_and_init(void) {
 // PIO + DMA HELPERS
 // ============================================================================
 
-static inline uint32_t mic_write_word(void) {
+static inline __attribute__((always_inline)) uint32_t mic_write_word(void) {
     return (uint32_t)((dma_hw->ch[KARAOKE_MIC_DMA_CH].write_addr -
                        (uint32_t)(uintptr_t)mic_ring) >> 2u) &
            (KARAOKE_MIC_RING_WORDS - 1u);
@@ -394,6 +407,7 @@ void karaoke_mic_reanchor(void) {
     mic_last_fill = KARAOKE_MIC_TARGET_FRAMES;
 }
 
+DSP_TIME_CRITICAL __attribute__((optimize("Os")))
 void karaoke_mic_discard_queued(void) {
     if (!mic_hw_running) return;
     mic_rd_word = mic_write_word() & ~1u;
@@ -415,8 +429,12 @@ void karaoke_mic_fill_input_bufs(uint32_t frames) {
     // Auxiliary channel 3 is unused (mono ADC lives on Input 2)
     memset(dst_aux, 0, frames * sizeof(float));
 
-    if (!mic_hw_running || !es8311_detected) {
+    if (!mic_hw_running || !mic_es_detected) {
         memset(dst_mic, 0, frames * sizeof(float));
+        if (mic_hw_running) {
+            mic_rd_word = (mic_rd_word + frames * 2u) & (KARAOKE_MIC_RING_WORDS - 1u);
+            mic_last_fill = 0;
+        }
         return;
     }
 
@@ -472,7 +490,7 @@ void karaoke_mic_fill_input_bufs(uint32_t frames) {
 }
 
 DSP_TIME_CRITICAL __attribute__((optimize("Os")))
-uint32_t karaoke_mic_poll_standalone(void) {
+uint32_t karaoke_mic_pace_block(void) {
     if (!mic_hw_running) return 0;
 
     uint32_t wr = mic_write_word();
@@ -484,28 +502,26 @@ uint32_t karaoke_mic_poll_standalone(void) {
     if (max_frames > AUDIO_BUFFER_SAMPLES) max_frames = AUDIO_BUFFER_SAMPLES;
 
     // Overrun / lap guard: keep below KARAOKE_MIC_HIGH_WATER so the shared
-    // consumer below never double-triggers a 128-frame backlog re-anchor.
+    // consumer never double-triggers a 128-frame backlog re-anchor.
     if (avail_frames > KARAOKE_MIC_HIGH_WATER) {
         if (!preset_loading) mic_overruns++;
         mic_rd_word = ((wr & ~1u) - (max_frames * 2u)) & (KARAOKE_MIC_RING_WORDS - 1u);
         avail_frames = max_frames;
     }
 
-    uint32_t frames = avail_frames;
-    if (frames > max_frames) frames = max_frames;
+    return (avail_frames > max_frames) ? max_frames : avail_frames;
+}
+
+DSP_TIME_CRITICAL __attribute__((optimize("Os")))
+uint32_t karaoke_mic_poll_standalone(void) {
+    uint32_t frames = karaoke_mic_pace_block();
+    if (frames == 0) return 0;
 
     // Optical input is absent/unlocked -> silence on Optical L/R
     memset(buf_l, 0, frames * sizeof(float));
     memset(buf_r, 0, frames * sizeof(float));
 
-    // Reuse the shared ES8311 ring consumer (handles preamp, auxiliary zeroing,
-    // undetected fallback, and underrun/overrun protection in one place).
     karaoke_mic_fill_input_bufs(frames);
-    if (!es8311_detected) {
-        mic_rd_word = (mic_rd_word + frames * 2u) & (KARAOKE_MIC_RING_WORDS - 1u);
-        mic_last_fill = (uint16_t)(avail_frames - frames);
-    }
-
     karaoke_usb_mix_fill_input_bufs(frames, audio_state.freq);
     process_input_block(frames);
     return frames;
@@ -551,7 +567,7 @@ bool karaoke_mic_fallback_delay_elapsed(void) {
 }
 
 bool karaoke_mic_has_signal(void) {
-    if (!mic_hw_running || !es8311_detected) return false;
+    if (!mic_hw_running || !mic_es_detected) return false;
 
     // While fallback is active, reuse the pipeline's live Q15 peak meter (> -54 dBFS).
     if (mic_fallback_active) {
@@ -649,7 +665,7 @@ void karaoke_mic_service(void) {
     es_cmd_tail = (uint8_t)((es_cmd_tail + 1u) & ES_CMD_Q_MASK);
     restore_interrupts(f);
 
-    if (!es8311_detected) return;
+    if (!mic_es_detected) return;
 
     if (es8311_write_reg(cmd.reg, cmd.val)) {
         if (cmd.reg == ES8311_REG14_SYS10)      es8311_pga_reg     = cmd.val;
@@ -660,8 +676,8 @@ void karaoke_mic_service(void) {
 
 void karaoke_mic_get_diag(KaraokeMicDiag *out) {
     if (!out) return;
-    out->es8311_detected    = es8311_detected;
-    out->es8311_chip_id     = es8311_chip_id;
+    out->es8311_detected    = mic_es_detected;
+    out->es8311_chip_id     = mic_es_chip_id;
     out->es8311_pga_reg     = es8311_pga_reg;
     out->es8311_scale_reg   = es8311_scale_reg;
     out->es8311_adc_vol_reg = es8311_adc_vol_reg;

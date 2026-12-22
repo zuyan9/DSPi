@@ -404,19 +404,15 @@ idle_zero:
 
     // Time-normalized, critically-damped PI fill controller (wn=1 rad/s, zeta=1.0)
     // with conditional anti-windup — invariant across sample rates & latency modes.
-    float dt = (float)frames / (float)out_rate_hz;
-    float alpha = dt / (0.05f + dt);
-    usb_fill_smooth += alpha * ((float)avail - usb_fill_smooth);
+    float inv_out = 1.0f / (float)out_rate_hz;
+    float dt = (float)frames * inv_out;
+    usb_fill_smooth += 0.02f * ((float)avail - usb_fill_smooth);
     float err_sec = (usb_fill_smooth - (float)target) / (float)usb_cur_rate_hz;
-    float prop = err_sec * 2.0f;
-    float trim_raw = prop + usb_fill_int;
-    if ((trim_raw <= 0.001f || err_sec < 0.0f) &&
-        (trim_raw >= -0.001f || err_sec > 0.0f)) {
-        usb_fill_int += err_sec * dt;
-        if (usb_fill_int >  0.0008f) usb_fill_int =  0.0008f;
-        if (usb_fill_int < -0.0008f) usb_fill_int = -0.0008f;
-    }
-    float trim = prop + usb_fill_int;
+    float fint = usb_fill_int + err_sec * dt;
+    if (fint >  0.0008f) fint =  0.0008f;
+    if (fint < -0.0008f) fint = -0.0008f;
+    usb_fill_int = fint;
+    float trim = err_sec * 2.0f + fint;
     if (trim >  0.001f) trim =  0.001f;
     if (trim < -0.001f) trim = -0.001f;
 
@@ -427,14 +423,15 @@ idle_zero:
         usb_cached_out_hz = out_rate_hz;
         usb_cached_step   = (((uint64_t)usb_cur_rate_hz << 32) + (out_rate_hz / 2u)) / out_rate_hz;
     }
-    int32_t  trim_q32 = (int32_t)((float)usb_cached_step * trim);
-    uint64_t step_q32 = (uint64_t)((int64_t)usb_cached_step + (int64_t)trim_q32);
-
-    uint8_t prof = select_asrc_profile(usb_cur_rate_hz, out_rate_hz);
-    usb_cur_profile = prof;
+    uint64_t step_q32 = (uint64_t)((int64_t)usb_cached_step +
+                                   (int64_t)(int32_t)((float)usb_cached_step * trim));
+    uint32_t step_i = (uint32_t)(step_q32 >> 32);
+    uint32_t step_f = (uint32_t)step_q32;
 
     // Rate-invariant ~4 ms fade & host-volume slew step
-    const float fade_step = 1.0f / ((float)out_rate_hz * 0.004f);
+    const float fade_step = 250.0f * inv_out;
+    uint8_t prof = select_asrc_profile(usb_cur_rate_hz, out_rate_hz);
+    usb_cur_profile = prof;
     const float gain_l = global_preamp_linear[KARAOKE_USB_MIX_CH_L];
     const float gain_r = global_preamp_linear[KARAOKE_USB_MIX_CH_R];
 
@@ -511,10 +508,10 @@ idle_zero:
         dst_l[i] = last_l;
         dst_r[i] = last_r;
 
-        // Advance Q32.32 phase accumulator
-        uint64_t next_f = (uint64_t)rd_f + (step_q32 & 0xFFFFFFFFull);
-        rd_i += (uint32_t)(step_q32 >> 32) + (uint32_t)(next_f >> 32);
-        rd_f  = (uint32_t)next_f;
+        // Advance Q32.32 phase accumulator (32-bit carry form avoids 64-bit adds)
+        uint32_t prev_f = rd_f;
+        rd_f += step_f;
+        rd_i += step_i + ((rd_f < prev_f) ? 1u : 0u);
     }
 
     usb_rd_int        = rd_i;

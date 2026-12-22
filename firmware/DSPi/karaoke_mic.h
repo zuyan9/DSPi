@@ -61,6 +61,13 @@ void karaoke_mic_discard_queued(void);
 // buf_in_ext[0] (Input 2, scaled by global_preamp_linear[2]) and zero buf_in_ext[1].
 void karaoke_mic_fill_input_bufs(uint32_t frames);
 
+// Hot path (RAM-resident): check if the local ES8311 DMA clock has accumulated
+// at least min_frames (from producer_block_bounds) and return the block size to
+// process (0 if not yet due), guarding against ring overrun. Used to pace both
+// standalone fallback and Optical-ASRC locked blocks at exact 0.000 ppm sync to
+// Optical Out with zero extra mic latency.
+uint32_t karaoke_mic_pace_block(void);
+
 // Hot path (RAM-resident): standalone 3.5mm producer when Optical RX is absent.
 // Zeroes buf_l/buf_r, fills buf_in_ext[0..1], and calls process_input_block().
 uint32_t karaoke_mic_poll_standalone(void);

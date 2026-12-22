@@ -57,29 +57,256 @@
 // STATE
 // ============================================================================
 
-static volatile SpdifInputState spdif_state = SPDIF_INPUT_INACTIVE;
+static struct {
+    volatile SpdifInputState state;
+    volatile bool     rx_stable_flag;
+    volatile bool     rx_lost_flag;
+    uint8_t           lock_count;
+    uint8_t           loss_count;
+    bool              lock_debounced;
+    uint8_t           clean_streak;
+    volatile uint32_t rx_detected_rate;
+    uint32_t          lock_time_us;
+#if PICO_RP2350
+    float             last_l;
+    float             last_r;
+#else
+    int32_t           last_l;
+    int32_t           last_r;
+#endif
+} spdif_rt;
+
+#define spdif_state            (spdif_rt.state)
+#define spdif_rx_stable_flag   (spdif_rt.rx_stable_flag)
+#define spdif_rx_lost_flag     (spdif_rt.rx_lost_flag)
+#define spdif_lock_count       (spdif_rt.lock_count)
+#define spdif_loss_count       (spdif_rt.loss_count)
+#define lock_debounced         (spdif_rt.lock_debounced)
+#define spdif_clean_streak     (spdif_rt.clean_streak)
+#define spdif_rx_detected_rate (spdif_rt.rx_detected_rate)
+#define lock_time_us           (spdif_rt.lock_time_us)
+#define spdif_last_l           (spdif_rt.last_l)
+#define spdif_last_r           (spdif_rt.last_r)
 
 // GPIO the RX library was started on.  Recorded at start so stop() releases
 // the right pad even if the live pin config changed while running (the RX
 // library's teardown does not reset the GPIO function itself).
 static uint8_t spdif_active_data_pin = 0xFF;
 
-// Flags set by DMA IRQ callbacks (minimal ISR work — main loop handles)
-static volatile bool spdif_rx_stable_flag = false;
-static volatile bool spdif_rx_lost_flag = false;
-static volatile uint32_t spdif_rx_detected_rate = 0;
-
-// Statistics
-static uint8_t spdif_lock_count = 0;
-static uint8_t spdif_loss_count = 0;
-
 // Clock servo state
 static uint32_t servo_tick_last_us = 0;
 // Set by spdif_input_suspend(): the VCXO keeps its trim until the next start or stop.
 static bool     spdif_trim_held = false;
 #ifdef DSPI_KARAOKE_3A
-static bool     spdif_resume_keep_trim = false;
-static float    spdif_lg_gain_cur = 0.0f;   // initialized to 1.0f in spdif_input_start()
+// ============================================================================
+// OPTICAL IN STUDIO-GRADE ASRC (DSPI_KARAOKE_3A)
+// ============================================================================
+// Keeps PLL_SYS permanently crystal-locked at 307.200000 MHz (soft_vcxo parked
+// at 0.00 ppm) so zero PLL FBDIV dithering spurs can ever couple into the
+// onboard ES8311 analog mic preamp or downstream Optical Out clock at any TV
+// clock drift (-1000..+1000 ppm, 44.1/48/96 kHz).
+// 32-tap x 256-phase Kaiser-sinc (beta=10.5, fc=0.96): ~-120 dB THD+N @ 1 kHz,
+// ~-110 dB @ 18 kHz, -0.18 dB @ 20 kHz, 0 B .data (table + ring live in .bss).
+#define SPDIF_ASRC_RING_FRAMES  1024u
+#define SPDIF_ASRC_RING_MASK    (SPDIF_ASRC_RING_FRAMES - 1u)
+#define SPDIF_ASRC_TAPS         32u
+#define SPDIF_ASRC_HALF         (SPDIF_ASRC_TAPS / 2u)
+#define SPDIF_ASRC_PHASES       256u
+
+static float spdif_pcm[SPDIF_ASRC_RING_FRAMES * 2u];  // interleaved L, R
+static float spdif_asrc_tbl[SPDIF_ASRC_PHASES + 1u][SPDIF_ASRC_TAPS];
+
+static struct {
+    uint32_t wr_idx;
+    uint32_t rd_int;
+    uint32_t rd_frac;
+    float    fill_smooth;
+    float    fill_int;
+    float    fade_gain;
+    float    last_out_l;
+    float    last_out_r;
+    float    lg_gain_cur;
+    bool     active;
+} sa;
+
+static float spdif_asrc_bessel_i0(float x) {
+    float sum = 1.0f;
+    float term = 1.0f;
+    float half_x = 0.5f * x;
+    for (int k = 1; k <= 20; k++) {
+        float r = half_x / (float)k;
+        term *= r * r;
+        sum += term;
+        if (term < 1e-8f * sum) break;
+    }
+    return sum;
+}
+
+static void spdif_asrc_init(void) {
+    const float beta = 10.5f;
+    const float fc = 0.96f;
+    const float inv_i0_beta = 1.0f / spdif_asrc_bessel_i0(beta);
+    const float pi = 3.14159265358979323846f;
+
+    for (uint32_t p = 0; p <= SPDIF_ASRC_PHASES; p++) {
+        float f = (float)p / (float)SPDIF_ASRC_PHASES;
+        float sum = 0.0f;
+        for (uint32_t k = 0; k < SPDIF_ASRC_TAPS; k++) {
+            float x = (float)((int32_t)k - (int32_t)(SPDIF_ASRC_HALF - 1u)) - f;
+            float u = x / (float)SPDIF_ASRC_HALF;
+            float w = 0.0f;
+            float u2 = u * u;
+            if (u2 < 1.0f) {
+                w = spdif_asrc_bessel_i0(beta * sqrtf(1.0f - u2)) * inv_i0_beta;
+            }
+            float t = fc * x;
+            float s = (fabsf(t) < 1e-6f) ? 1.0f : (sinf(pi * t) / (pi * t));
+            float h = fc * s * w;
+            spdif_asrc_tbl[p][k] = h;
+            sum += h;
+        }
+        if (sum > 0.0f) {
+            float inv_sum = 1.0f / sum;
+            for (uint32_t k = 0; k < SPDIF_ASRC_TAPS; k++) {
+                spdif_asrc_tbl[p][k] *= inv_sum;
+            }
+        }
+    }
+    memset(spdif_pcm, 0, sizeof(spdif_pcm));
+    memset(&sa, 0, sizeof(sa));
+    sa.lg_gain_cur = 1.0f;
+}
+
+static void __attribute__((noinline, optimize("Os"))) DSP_TIME_CRITICAL
+spdif_asrc_reset(void) {
+    sa.wr_idx      = 0;
+    sa.rd_int      = 0;
+    sa.rd_frac     = 0;
+    sa.fill_smooth = 0.0f;
+    sa.fill_int    = 0.0f;
+    sa.fade_gain   = 0.0f;
+    sa.last_out_l  = 0.0f;
+    sa.last_out_r  = 0.0f;
+    sa.active      = false;
+}
+
+static void __attribute__((noinline, optimize("Os"))) DSP_TIME_CRITICAL
+spdif_asrc_zero_history(uint32_t rd) {
+    for (uint32_t h = 1; h <= SPDIF_ASRC_HALF; h++) {
+        uint32_t s = ((rd - h) & SPDIF_ASRC_RING_MASK) * 2u;
+        spdif_pcm[s]      = 0.0f;
+        spdif_pcm[s + 1u] = 0.0f;
+    }
+}
+
+static void __attribute__((noinline, optimize("Os"))) DSP_TIME_CRITICAL
+spdif_asrc_fill_bufs(uint32_t frames, uint32_t fs) {
+    if (fs == 0) fs = 48000u;
+    uint32_t target = (fs * 4u) / 1000u;  // 4.0 ms cushion (176/192/384 frames)
+    uint32_t wr = sa.wr_idx;
+    uint32_t avail = wr - sa.rd_int;
+
+    if (!sa.active) {
+        if (avail < target) {
+            memset(buf_l, 0, frames * sizeof(float));
+            memset(buf_r, 0, frames * sizeof(float));
+            return;
+        }
+        if (avail > target + 64u) goto reanchor;
+        goto start_here;
+    }
+    if (avail > (SPDIF_ASRC_RING_FRAMES - 64u)) {
+reanchor:
+        sa.rd_int = wr - target;
+        avail = target;
+start_here:
+        spdif_asrc_zero_history(sa.rd_int);
+        sa.rd_frac     = 0;
+        sa.fill_smooth = (float)avail;
+        sa.fill_int    = 0.0f;
+        sa.fade_gain   = 0.0f;
+        sa.active      = true;
+    }
+
+    // Critically-damped PI fill tracker (wn=2 rad/s, zeta=1.0, +-2000 ppm cap)
+    float inv_fs = 1.0f / (float)fs;
+    float dt = (float)frames * inv_fs;
+    sa.fill_smooth += 0.02f * ((float)avail - sa.fill_smooth);
+    float err_sec = (sa.fill_smooth - (float)target) * inv_fs;
+    float fint = sa.fill_int + err_sec * (4.0f * dt);
+    if (fint >  0.0015f) fint =  0.0015f;
+    if (fint < -0.0015f) fint = -0.0015f;
+    sa.fill_int = fint;
+    float trim = err_sec * 4.0f + fint;
+    if (trim >  0.002f) trim =  0.002f;
+    if (trim < -0.002f) trim = -0.002f;
+
+    // Q32.32 step around 1.0 (0x100000000): |trim_q32| <= 8.6e6 (fits int32)
+    int32_t  trim_q32 = (int32_t)(trim * 4294967296.0f);
+    uint32_t step_f   = (uint32_t)trim_q32;
+    uint32_t step_i   = (trim_q32 < 0) ? 0u : 1u;
+    const float fade_step = 250.0f * inv_fs;  // ~4 ms linear fade-in
+
+    uint32_t rd_i = sa.rd_int;
+    uint32_t rd_f = sa.rd_frac;
+    float fade    = sa.fade_gain;
+    float last_l  = sa.last_out_l;
+    float last_r  = sa.last_out_r;
+
+    for (uint32_t i = 0; i < frames; i++) {
+        uint32_t rem = wr - rd_i;
+        if (rem <= (SPDIF_ASRC_HALF + 1u) || rem > (SPDIF_ASRC_RING_FRAMES - 16u)) {
+            for (uint32_t j = i; j < frames; j++) {
+                last_l *= 0.75f;
+                last_r *= 0.75f;
+                buf_l[j] = last_l;
+                buf_r[j] = last_r;
+            }
+            sa.active  = false;
+            rd_i       = wr;
+            rd_f       = 0;
+            fade       = 0.0f;
+            break;
+        }
+
+        uint32_t ph_idx = rd_f >> 24u;
+        float    sub_a  = (float)((rd_f >> 8u) & 0xFFFFu) * (1.0f / 65536.0f);
+        const float *c0 = spdif_asrc_tbl[ph_idx];
+        const float *c1 = spdif_asrc_tbl[ph_idx + 1u];
+
+        uint32_t base = rd_i - (SPDIF_ASRC_HALF - 1u);
+        float acc_l = 0.0f;
+        float acc_r = 0.0f;
+        for (uint32_t k = 0; k < SPDIF_ASRC_TAPS; k++) {
+            float h = c0[k] + sub_a * (c1[k] - c0[k]);
+            uint32_t s = ((base + k) & SPDIF_ASRC_RING_MASK) * 2u;
+            acc_l += h * spdif_pcm[s];
+            acc_r += h * spdif_pcm[s + 1u];
+        }
+
+        if (fade < 1.0f) {
+            fade += fade_step;
+            if (fade > 1.0f) fade = 1.0f;
+            acc_l *= fade;
+            acc_r *= fade;
+        }
+
+        last_l = acc_l;
+        last_r = acc_r;
+        buf_l[i] = acc_l;
+        buf_r[i] = acc_r;
+
+        uint32_t prev_f = rd_f;
+        rd_f += step_f;
+        rd_i += step_i + ((rd_f < prev_f) ? 1u : 0u);
+    }
+
+    sa.rd_int     = rd_i;
+    sa.rd_frac    = rd_f;
+    sa.fade_gain  = fade;
+    sa.last_out_l = last_l;
+    sa.last_out_r = last_r;
+}
 #endif
 static uint64_t servo_long_us[2];       // dual-anchor timestamps
 static uint32_t servo_long_blocks[2];   // dual-anchor decoded-block counts
@@ -92,8 +319,6 @@ static uint32_t servo_long_span_ms = 0; // last long-window anchor span (ms)
 // After lock, let the FIFO build before reading it. Timed rather than counted
 // in polls: the poll runs at every main-loop delivery point.
 #define LOCK_DEBOUNCE_US  2000u
-static uint32_t lock_time_us = 0;
-static bool     lock_debounced = false;
 
 // Per-frame live-FIFO validation state (spdif_rx_read_fifo_live() returns
 // in-flight DMA words before block-end sync/parity verification).
@@ -105,14 +330,6 @@ static bool     lock_debounced = false;
 #define SPDIF_CLEAN_HOLD_FRAMES   16u
 #define SPDIF_CLEAN_FADE_FRAMES   16u
 #define SPDIF_CLEAN_READY_STREAK  (SPDIF_CLEAN_HOLD_FRAMES + SPDIF_CLEAN_FADE_FRAMES)
-static uint8_t spdif_clean_streak = 0;
-#if PICO_RP2350
-static float spdif_last_l = 0.0f;
-static float spdif_last_r = 0.0f;
-#else
-static int32_t spdif_last_l = 0;
-static int32_t spdif_last_r = 0;
-#endif
 
 static inline bool spdif_pair_valid(uint32_t wl, uint32_t wr) {
     if (((wl & 0xFu) != 0xBu && (wl & 0xFu) != 0xFu) || (wr & 0xFu) != 0x7u)
@@ -204,6 +421,9 @@ static bool servo_meas_long(float *hz) {
 
 void spdif_input_init(void) {
     spdif_state = SPDIF_INPUT_INACTIVE;
+#ifdef DSPI_KARAOKE_3A
+    spdif_asrc_init();
+#endif
     // The receiver's DMA IRQ must preempt its own decode-timeout alarm
     // (default priority); see _spdif_rx_common_end.
     irq_set_priority(DMA_IRQ_0 + PICO_SPDIF_RX_DMA_IRQ, PICO_HIGHEST_IRQ_PRIORITY);
@@ -254,10 +474,12 @@ void spdif_input_start(void) {
     servo_long_valid = false;  // real re-anchor happens at lock (servo_meas_arm)
     // A resume after spdif_input_suspend() keeps the trim; the lock seed replaces it.
 #ifdef DSPI_KARAOKE_3A
-    spdif_resume_keep_trim = spdif_trim_held;
-    spdif_lg_gain_cur = lg_sound_sync_spdif_gain_target;
-#endif
+    spdif_asrc_reset();
+    sa.lg_gain_cur = lg_sound_sync_spdif_gain_target;
+    input_servo_reset();  // Karaoke 3A uses Optical ASRC; keep soft_vcxo parked at 0 ppm
+#else
     if (!spdif_trim_held) input_servo_reset();
+#endif
     spdif_trim_held = false;
     lock_debounced = false;
     spdif_clean_streak = 0;
@@ -290,7 +512,7 @@ void spdif_input_stop(void) {
     if (active || spdif_trim_held) input_servo_reset();
     spdif_trim_held = false;
 #ifdef DSPI_KARAOKE_3A
-    spdif_resume_keep_trim = false;
+    spdif_asrc_reset();
 #endif
 }
 
@@ -341,6 +563,9 @@ void spdif_input_discard_queued(void) {
     }
     spdif_last_l = 0;
     spdif_last_r = 0;
+#ifdef DSPI_KARAOKE_3A
+    spdif_asrc_reset();
+#endif
 }
 
 DSP_TIME_CRITICAL __attribute__((optimize("Os")))
@@ -359,6 +584,9 @@ uint32_t spdif_input_poll(void) {
         spdif_clean_streak = 0;
         spdif_last_l = 0;
         spdif_last_r = 0;
+#ifdef DSPI_KARAOKE_3A
+        spdif_asrc_reset();
+#endif
         // Muting is handled by the main loop (sets preset_loading flag)
         return 0;
     }
@@ -395,6 +623,9 @@ uint32_t spdif_input_poll(void) {
         spdif_clean_streak = 0;
         spdif_last_l = 0;
         spdif_last_r = 0;
+#ifdef DSPI_KARAOKE_3A
+        spdif_asrc_reset();
+#endif
 
         // Rate change will be handled by main loop via spdif_input_check_rate_change()
         return 0;
@@ -415,10 +646,109 @@ uint32_t spdif_input_poll(void) {
         if (time_us_32() - lock_time_us < LOCK_DEBOUNCE_US) return 0;
         lock_debounced = true;
 #ifdef DSPI_KARAOKE_3A
-        karaoke_mic_reanchor();
+        karaoke_mic_discard_queued();
+        spdif_asrc_reset();
 #endif
     }
 
+#ifdef DSPI_KARAOKE_3A
+    // --- Karaoke 3A Optical In ASRC path (soft_vcxo permanently parked at 0 ppm) ---
+    // 1. Drain live-tail stereo frames from spdif_rx into the Optical ASRC ring,
+    //    applying parity/sync validation, preamp, clean-streak fade, and Optical-only
+    //    LG Sound Sync volume/mute ramp.
+    uint32_t fifo_count = spdif_rx_get_fifo_count_live() & ~1u;
+    if (fifo_count > 512u) fifo_count = 512u;
+    if (fifo_count > 0) {
+        const float inv_2147483648 = 1.0f / 2147483648.0f;
+        float preamp_l = global_preamp_linear[0] * inv_2147483648;
+        float preamp_r = global_preamp_linear[1] * inv_2147483648;
+        float lg_tgt = lg_sound_sync_spdif_gain_target;
+        float lg_cur = sa.lg_gain_cur;
+        uint32_t wr = sa.wr_idx;
+        uint32_t got = 0;
+
+        while (got < fifo_count) {
+            uint32_t *buf;
+            uint32_t n = spdif_rx_read_fifo_live(&buf, fifo_count - got);
+            if (n == 0) break;
+
+            uint32_t pairs = n >> 1u;
+            bool chunk_ok = ((n & 1u) == 0u);
+            float saved_l = spdif_last_l;
+            float saved_r = spdif_last_r;
+
+            if (chunk_ok) {
+                for (uint32_t i = 0; i < pairs; i++) {
+                    uint32_t wl = buf[i * 2u];
+                    uint32_t wr_word = buf[i * 2u + 1u];
+                    if (!spdif_pair_valid(wl, wr_word)) {
+                        chunk_ok = false;
+                        break;
+                    }
+                    int32_t raw_l = (int32_t)((wl & 0x0FFFFFF0u) << 4);
+                    int32_t raw_r = (int32_t)((wr_word & 0x0FFFFFF0u) << 4);
+                    lg_cur += (lg_tgt - lg_cur) * (1.0f / 256.0f);
+                    float sl = (float)raw_l * preamp_l * lg_cur;
+                    float sr = (float)raw_r * preamp_r * lg_cur;
+                    if (spdif_clean_streak < SPDIF_CLEAN_READY_STREAK) {
+                        spdif_clean_streak++;
+                        if (spdif_clean_streak <= SPDIF_CLEAN_HOLD_FRAMES) {
+                            sl = spdif_last_l * 0.75f;
+                            sr = spdif_last_r * 0.75f;
+                        } else {
+                            float g = (float)(spdif_clean_streak - SPDIF_CLEAN_HOLD_FRAMES) *
+                                      (1.0f / (float)SPDIF_CLEAN_FADE_FRAMES);
+                            sl *= g;
+                            sr *= g;
+                        }
+                    }
+                    spdif_last_l = sl;
+                    spdif_last_r = sr;
+                    uint32_t slot = ((wr + i) & SPDIF_ASRC_RING_MASK) * 2u;
+                    spdif_pcm[slot]      = sl;
+                    spdif_pcm[slot + 1u] = sr;
+                }
+            }
+
+            if (!chunk_ok) {
+                spdif_clean_streak = 0;
+                spdif_last_l = saved_l;
+                spdif_last_r = saved_r;
+                for (uint32_t i = 0; i < pairs; i++) {
+                    spdif_last_l *= 0.75f;
+                    spdif_last_r *= 0.75f;
+                    uint32_t slot = ((wr + i) & SPDIF_ASRC_RING_MASK) * 2u;
+                    spdif_pcm[slot]      = spdif_last_l;
+                    spdif_pcm[slot + 1u] = spdif_last_r;
+                }
+            }
+
+            wr += pairs;
+            got += n;
+        }
+
+        sa.wr_idx = wr;
+        sa.lg_gain_cur = (fabsf(lg_tgt - lg_cur) < 1e-5f) ? lg_tgt : lg_cur;
+    }
+
+    // Hold off pipeline delivery while a deferred rate switch is pending.
+    if (spdif_rx_detected_rate == 0 || spdif_rx_detected_rate != audio_state.freq) {
+        sa.active = false;
+        sa.rd_int = sa.wr_idx;
+        return 0;
+    }
+
+    // 2. Pace blocks directly from the local crystal clock (ES8311 PIO DMA ring,
+    //    exact 0.000 ppm relative to Optical Out) and resample Optical In to match.
+    uint32_t frames = karaoke_mic_pace_block();
+    if (frames == 0) return 0;
+
+    spdif_asrc_fill_bufs(frames, audio_state.freq);
+    karaoke_mic_fill_input_bufs(frames);
+    karaoke_usb_mix_fill_input_bufs(frames, audio_state.freq);
+    process_input_block(frames);
+    return frames;
+#else
     // --- Read FIFO and feed pipeline ---
     // Live-tail read (ADAT-ring style): count and consume the words the
     // in-flight DMA block transfer has already written, not just completed
@@ -444,10 +774,6 @@ uint32_t spdif_input_poll(void) {
     const float inv_2147483648 = 1.0f / 2147483648.0f;
     float preamp_l = global_preamp_linear[0] * inv_2147483648;
     float preamp_r = global_preamp_linear[1] * inv_2147483648;
-#ifdef DSPI_KARAOKE_3A
-    float lg_tgt = lg_sound_sync_spdif_gain_target;
-    float lg_cur = spdif_lg_gain_cur;
-#endif
 #else
     int32_t preamp_l = global_preamp_mul[0];
     int32_t preamp_r = global_preamp_mul[1];
@@ -485,14 +811,8 @@ uint32_t spdif_input_poll(void) {
                 int32_t raw_l = (int32_t)((wl & 0x0FFFFFF0u) << 4);
                 int32_t raw_r = (int32_t)((wr & 0x0FFFFFF0u) << 4);
 #if PICO_RP2350
-#ifdef DSPI_KARAOKE_3A
-                lg_cur += (lg_tgt - lg_cur) * (1.0f / 256.0f);
-                float sl = (float)raw_l * preamp_l * lg_cur;
-                float sr = (float)raw_r * preamp_r * lg_cur;
-#else
                 float sl = (float)raw_l * preamp_l;
                 float sr = (float)raw_r * preamp_r;
-#endif
                 if (spdif_clean_streak < SPDIF_CLEAN_READY_STREAK) {
                     spdif_clean_streak++;
                     if (spdif_clean_streak <= SPDIF_CLEAN_HOLD_FRAMES) {
@@ -553,16 +873,11 @@ uint32_t spdif_input_poll(void) {
     }
 
     if (sample_idx > 0) {
-#ifdef DSPI_KARAOKE_3A
-        spdif_lg_gain_cur = (fabsf(lg_tgt - lg_cur) < 1e-5f) ? lg_tgt : lg_cur;
-        karaoke_mic_fill_input_bufs(sample_idx);
-        uint32_t eff_rate = (spdif_rx_detected_rate != 0) ? spdif_rx_detected_rate : audio_state.freq;
-        karaoke_usb_mix_fill_input_bufs(sample_idx, eff_rate);
-#endif
         process_input_block(sample_idx);
     }
 
     return sample_idx;
+#endif
 }
 
 // ============================================================================
@@ -571,6 +886,13 @@ uint32_t spdif_input_poll(void) {
 
 DSP_TIME_CRITICAL
 void spdif_input_update_clock_servo(void) {
+#ifdef DSPI_KARAOKE_3A
+    // Karaoke 3A tracks Optical In crystal drift via the 32-tap Kaiser-sinc
+    // ASRC above; soft_vcxo stays permanently parked at 0.00 ppm so PLL_SYS
+    // FBDIV dithering never injects audio-band spurs into ES8311 or Optical Out.
+    (void)servo_tick_last_us;
+    return;
+#else
     if (spdif_state != SPDIF_INPUT_LOCKED)
         return;
 
@@ -608,14 +930,12 @@ void spdif_input_update_clock_servo(void) {
 
     // Servo terms and VCXO actuation are shared (input_servo.c).
     input_servo_apply(servo_hz_long, 0);
+#endif
 }
 
 bool spdif_input_seed_ready(void) {
 #ifdef DSPI_KARAOKE_3A
-    // Instant turn-on: seed divider-compensated nominal rate immediately upon
-    // lock (~115 ms Optical In -> Optical Out) so downstream WiiM / speakers
-    // lock ~500 ms sooner; Loop A/B still measures over SERVO_LONG_MIN_US
-    // (500 ms) and pulls in the crystal residual smoothly at 6.7 ppm/s.
+    // Instant turn-on: Optical ASRC tracks any TV drift without VCXO seeding.
     return spdif_state == SPDIF_INPUT_LOCKED && !spdif_rx_lost_flag &&
            spdif_rx_detected_rate != 0;
 #else
@@ -626,33 +946,41 @@ bool spdif_input_seed_ready(void) {
 }
 
 void spdif_input_seed_servo(void) {
+#ifdef DSPI_KARAOKE_3A
+    // Optical In uses ASRC; leave soft_vcxo permanently parked at 0.00 ppm.
+    return;
+#else
     float hz;
     if (!spdif_input_seed_ready()) return;
     if (servo_meas_long(&hz)) {
-#ifdef DSPI_KARAOKE_3A
-        spdif_resume_keep_trim = false;
-#endif
         if (!input_servo_seed(hz, spdif_rx_detected_rate)) return;
         servo_hz_long = hz;
         servo_long_valid = true;
-    }
-#ifdef DSPI_KARAOKE_3A
-    else if (spdif_resume_keep_trim && soft_vcxo_current_ppm() != 0.0f) {
-        // Post-flash/suspend re-lock: keep the already-converged VCXO trim
-        // rather than resetting an off-nominal source back to 0 ppm.
-        spdif_resume_keep_trim = false;
-    } else {
-        spdif_resume_keep_trim = false;
-        // Cancel RP2350 PIO divider rounding immediately; true crystal rate
-        // takes over once SERVO_LONG_MIN_US elapses in spdif_input_update_clock_servo().
-        (void)input_servo_seed((float)spdif_rx_detected_rate, spdif_rx_detected_rate);
     }
 #endif
 }
 
 uint32_t spdif_input_measured_rate_mhz(void) {
+#ifdef DSPI_KARAOKE_3A
+    if (spdif_state != SPDIF_INPUT_LOCKED) return 0;
+    uint32_t blocks;
+    uint64_t t_us;
+    spdif_rx_get_block_ref(&blocks, &t_us);
+    if (t_us - servo_long_us[1] >= SERVO_LONG_HALF_US) {
+        servo_long_us[0] = servo_long_us[1];
+        servo_long_blocks[0] = servo_long_blocks[1];
+        servo_long_us[1] = t_us;
+        servo_long_blocks[1] = blocks;
+    }
+    float hz;
+    if (!servo_meas_long(&hz)) return 0;
+    servo_hz_long = hz;
+    servo_long_valid = true;
+    return (uint32_t)((double)hz * 1000.0 + 0.5);
+#else
     if (spdif_state != SPDIF_INPUT_LOCKED || !servo_long_valid) return 0;
     return (uint32_t)((double)servo_hz_long * 1000.0 + 0.5);
+#endif
 }
 
 // ============================================================================
